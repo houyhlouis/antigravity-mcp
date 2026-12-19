@@ -482,13 +482,17 @@ def open_handle(path, directory=False, share=1, access=None, disposition=3, attr
         raise
 
 
+def handle_change_time(handle):
+    """Return NT change time. Python 3.11 st_ctime is the creation time."""
+    info = FileBasicInfo()
+    api().check(api().kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info)))
+    return info.changed
+
+
 def file_change_time(path):
-    """True NT change time; Python 3.11 st_ctime is the creation time."""
     handle = open_handle(path, share=7, access=0x80)
     try:
-        info = FileBasicInfo()
-        api().check(api().kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info)))
-        return info.changed
+        return handle_change_time(handle)
     finally:
         api().kernel.CloseHandle(handle)
 

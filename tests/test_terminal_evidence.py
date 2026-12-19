@@ -753,7 +753,7 @@ class EvidenceMigration(Files, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(orphan_log.exists())
         db = Store(path.parent)
         self.addCleanup(db.close)
-        self.assertEqual(db.db.execute("PRAGMA user_version").fetchone()[0], 5)
+        self.assertEqual(db.db.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
         self.assertEqual(db.project_for_id("old-spelling")["project_id"], task["project_id"])
         self.assertEqual(db.task(tid), task)
         self.assertEqual(db.turn(tid, "turn-1"), turn)
@@ -816,3 +816,74 @@ class EvidenceMigration(Files, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(logs[uncertain].exists())
         self.assertTrue(logs[unrelated].exists())
         self.assertEqual(db.task(existing["task_id"]), existing)
+
+    async def test_v5_claim_and_offer_backfill_is_atomic_for_existing_readers(self):
+        self.files()
+        path, schema, task, turn = self.version_three()
+        tid = task["task_id"]
+        identity = ["fixture", 1, 2, 3, 4, 5]
+        task.update(_agy_identity=identity, available_models=[{"modelId": "prior"}])
+        blocker = life.new_task({"path": str(self.work), "kind": "folder", "project_id": task["project_id"]}, {}, [])
+        blocker["status"] = "completed"
+        blocker["process"]["alive"] = True
+        blocker["background"]["subagents_possibly_running"] = True
+        life.claims(blocker)
+        blocker["process"]["alive"] = False
+        digest = hashlib.sha256(b"staged result").hexdigest()
+        connect = sqlite3.connect
+        with closing(connect(path, isolation_level=None)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE INDEX pending_io_due ON pending_io(retry_after)")
+            store.retention.migrate(db)
+            db.execute("UPDATE tasks SET data=? WHERE id=?", (json_text(task), tid))
+            db.execute("INSERT INTO tasks VALUES(?,NULL,'completed',2,?)", (blocker["task_id"], json_text(blocker)))
+            db.execute("INSERT INTO artifacts VALUES(?,?)", (tid, digest))
+            db.execute("INSERT INTO pending_io(task,turn,kind,value) VALUES(?,'turn-1',?,'staged result')",
+                       (tid, "artifact:" + digest))
+            db.execute("PRAGMA user_version=5")
+
+        def prior_state(db):
+            return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in (
+                "projects", "project_aliases", "turns", "requests", "operations", "pending_io",
+                "worktree_cleanup", "project_artifacts", "artifacts")}
+
+        def interrupted(*args, **kwargs):
+            def deny_commit(code, name, value, *_):
+                if code == sqlite3.SQLITE_PRAGMA and name == "user_version" and value == "6":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            conn = connect(*args, **kwargs)
+            conn.set_authorizer(deny_commit)
+            return conn
+
+        with closing(connect(path, isolation_level=None)) as reader:
+            before = prior_state(reader)
+            tables = reader.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall()
+            with patch.object(sqlite3, "connect", interrupted), self.assertRaises(BridgeError) as failed:
+                Store(path.parent)
+            self.assertEqual(failed.exception.code, "state_invalid")
+            self.assertEqual(reader.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(reader.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall(), tables)
+            self.assertEqual(prior_state(reader), before)
+            reader.execute("BEGIN")
+            original = reader.execute("SELECT * FROM tasks ORDER BY rowid").fetchall()
+            with patch.object(store.retention, "migrate", side_effect=AssertionError("Repeated v5 migration")):
+                db = Store(path.parent)
+            self.addCleanup(db.close)
+            self.assertEqual(reader.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(reader.execute("SELECT * FROM tasks ORDER BY rowid").fetchall(), original)
+            reader.rollback()
+            self.assertEqual(reader.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
+            self.assertEqual(reader.execute("SELECT id,session,status,created,data FROM tasks ORDER BY rowid").fetchall(),
+                             original)
+            self.assertEqual(prior_state(reader), before)
+
+        self.assertTrue(schema.exists())
+        self.assertEqual(db.project_for_id("old-spelling")["project_id"], task["project_id"])
+        self.assertEqual(db.turn(tid, "turn-1"), turn)
+        self.assertEqual(db.begin("old", "agy_close", {"task_id": tid}), {"task_id": tid, "status": "closed"})
+        self.assertEqual(db.claimants(()), [blocker])
+        self.assertEqual(db.previous_offer(task, identity), task)
+        with patch.object(store, "SCHEMA_VERSION", 5), self.assertRaises(BridgeError) as older:
+            Store(path.parent)
+        self.assertEqual(older.exception.code, "state_newer_schema")

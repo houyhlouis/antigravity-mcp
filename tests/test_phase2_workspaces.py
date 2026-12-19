@@ -468,9 +468,21 @@ class FallbackTests(Harness):
         self.assertEqual(migrated.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
 
     async def test_observed_edits_form_an_exact_patch_but_previews_are_marked(self):
-        # Explicitly exercise the no-repository branch. The default fixture root
-        # can itself be inside the source checkout on CI.
-        t = await self.start("#fake:steer-wait")
+        from antigravity_local_mcp.events import Journal
+
+        # The fixture writes its first chunk on a different thread. Process it
+        # before the edit so cancellation cannot turn it into background work.
+        ready = asyncio.Event()
+        chunk = Journal.chunk
+
+        def observe(journal, kind, text):
+            chunk(journal, kind, text)
+            if kind == "message" and text == "Original ":
+                ready.set()
+
+        with patch.object(Journal, "chunk", observe):
+            t = await self.start("#fake:steer-wait")
+            await asyncio.wait_for(ready.wait(), 5)
         tid = t["task_id"]
         journal = self.service.sessions[tid].journal
         exact = "contact maintainer@corp.dev\npassword = fake-secret\n"
@@ -478,10 +490,19 @@ class FallbackTests(Harness):
                         "status": "completed", "content": [{"type": "diff", "path": str(self.work/"note"), "newText": exact}]})
         journal.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": exact}})
         await self.control("interrupt", tid, expected_turn_id="turn-1")
-        await self.wait_for(tid, "interrupted")
-        message = next(e for e in (await self.call("events", task_id=tid))["events"] if e["kind"] == "message")
+        state = await self.wait_for(tid, "interrupted", activity="none", claims=[])
+        page = await self.call("events", task_id=tid)
+        messages = [e for e in page["events"] if e["kind"] == "message"]
+        self.assertEqual(len(messages), 2)
+        initial, message = messages
+        self.assertEqual(initial["data"]["text"], "Original ")
         self.assertTrue(message["data"]["redacted"])
         self.assertNotIn("fake-secret", message["data"]["text"])
+        self.assertEqual(message["data"]["text"], "contact [REDACTED]\n[REDACTED]\n")
+        for public in (state, page, await self.call("history", task_id=tid), await self.call("list")):
+            self.assertNotIn("maintainer@corp.dev", json.dumps(public))
+            self.assertNotIn("fake-secret", json.dumps(public))
+        # The default fixture root can itself be inside the source checkout on CI.
         with patch.object(self.service.workspaces, "protected_location", return_value=None):
             result = await self.call("diff", task_id=tid, turn_id="turn-1")
         self.assertEqual(result["source"], "acp")

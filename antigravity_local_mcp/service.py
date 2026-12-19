@@ -1,6 +1,5 @@
 """Broker-side task admission, controls, recovery and journal queries."""
 import asyncio
-import json
 import os
 import sqlite3
 import time
@@ -148,12 +147,9 @@ class Service:
 
     def check_folders(self, paths, own=None):
         self.workspaces.check_admission(paths)
-        for t in self.store.rows("SELECT data FROM tasks WHERE status!='archived'"):
+        for t, claims in self.workspaces.active_claims():
             if t["task_id"] == own:
                 continue
-            claims = list(t["claims"])
-            if t["task_id"] in self.reserved:
-                claims += [{"path": p, "kind": "starting"} for p in self.reserved[t["task_id"]]]
             blockers = [c for c in claims if any(overlaps(c["path"], path) for path in paths)]
             if blockers:
                 raise BridgeError("workspace_busy", f"{t['name']} reserves an overlapping folder",
@@ -161,7 +157,8 @@ class Service:
                     next_steps=["Wait for the task, use agy_close, or select a separate worktree."])
 
     def live_orphans(self):
-        records = self.store.rows("SELECT data FROM tasks WHERE status IN ('needs_resume','uncertain')")
+        records = self.store.rows("""SELECT data FROM tasks INDEXED BY tasks_recovery
+            WHERE status IN ('needs_resume','uncertain') ORDER BY rowid""")
         return [t for t in records if t["task_id"] not in self.sessions
                 and (previous_process(t, process_running)["alive"]
                      or (t["process"].get("cleanup_pending") and not previous_tree_absent(t)))]
@@ -171,11 +168,13 @@ class Service:
         paths = [t["workdir"], *t["add_dirs"]]
         async with self.admission:
             # Recheck after waiting for an admission or a slow eviction.
-            for path in paths:
-                project_path(self.config, path)
-            self.check_folders(paths, tid)
-            orphans = self.live_orphans()
-            while len(self.sessions) + len(orphans) >= self.config.max_live_sessions:
+            while True:
+                for path in paths:
+                    project_path(self.config, path)
+                self.check_folders(paths, tid)
+                orphans = self.live_orphans()
+                if len(self.sessions) + len(orphans) < self.config.max_live_sessions:
+                    break
                 now = time.time()
                 candidates = sorted(self.sessions.values(), key=lambda s:s.task["last_activity"])
                 victim = next((s for s in candidates if s.task["engine"] == "acp" and not s.task["claims"] and s.task["session_open"]
@@ -186,10 +185,9 @@ class Service:
                                       tasks=[compact(s.task) for s in candidates] + [compact(t) for t in orphans])
                 async with self.lock(victim.task["task_id"]):
                     await victim.close("lru_close")
-                self.check_folders(paths, tid)
-            self.reserved[tid] = paths
             t["_repo_scope"] = scope(paths)
             session = PrintSession(t, self) if t["engine"] == "headless" else Session(t, self)
+            self.reserved[tid] = paths
             self.sessions[tid] = session
             return session
 
@@ -338,7 +336,7 @@ class Service:
         view = a.get("view", "default")
         if view == "artifact":
             path = db.artifact_path(t["task_id"], a["artifact_id"])
-            with os.fdopen(private_file(path, os.O_RDONLY, share_delete=True), "rb") as stream:
+            with os.fdopen(private_file(path, os.O_RDONLY, share_delete=True), "rb", buffering=0) as stream:
                 page = (stream, path.name, a.get("offset", 0), a.get("limit", 65536))
                 if os.fstat(stream.fileno()).st_size <= 65536:
                     return db.artifact_page(*page)
@@ -375,13 +373,8 @@ class Service:
         executable = await self.workers.run(self.native.check_engine, t["engine"], continuing=continuing)
         if "model" not in args and "effort" not in args:
             return executable
-        known = set()
-        for row in self.store.db.execute("SELECT data FROM tasks WHERE session IS NOT NULL ORDER BY created DESC"):
-            old = json.loads(row[0])
-            if (old["workdir"] == t["workdir"] and old["agent"] == t["agent"] and old["engine"] == "acp"
-                    and old.get("_agy_identity") == list(executable)):
-                known = known_models(old)
-                break
+        old = self.store.previous_offer(t, list(executable))
+        known = known_models(old) if old else set()
         model = args.get("model")
         if model is None and t["engine"] == "headless":
             model = t.get("_headless_settings", {}).get("model")
@@ -476,11 +469,18 @@ class Service:
         contents = prepare(t["workdir"], a, t["engine"])
         self.check_folders([t["workdir"], *dirs])
         session = await self.reserve(t)
-        with self.store.atomic():
-            ids = {"task_id": t["task_id"], "project_id": project["project_id"]}
-            self.store.finish(a["request_id"], "uncertain", {"ids": ids}, owner=t["task_id"])
-            session.journal.save()
-            session.journal.emit("task_created", {}, "system")
+        try:
+            with self.store.atomic():
+                ids = {"task_id": t["task_id"], "project_id": project["project_id"]}
+                self.store.finish(a["request_id"], "uncertain", {"ids": ids}, owner=t["task_id"])
+                session.journal.save()
+                session.journal.emit("task_created", {}, "system")
+        except BaseException:
+            # No launch job exists yet. A failed publication has no native owner.
+            self.reserved.pop(t["task_id"], None)
+            self.depart(session)
+            raise
+
         async def launch():
             try:
                 async with self.lock(t["task_id"]):

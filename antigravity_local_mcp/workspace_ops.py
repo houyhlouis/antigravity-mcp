@@ -84,6 +84,20 @@ class Workspaces:
             if intersects(roots, paths):
                 interrupted.set()
 
+    def active_claims(self):
+        """Include a reservation even between session allocation and the first task save."""
+        reserved = self.service.reserved
+        owners = {t["task_id"]: t for t in self.store.claimants(reserved)}
+        for tid, session in self.service.sessions.items():
+            task = session.task
+            if task["status"] != "archived" and (tid in reserved or task["claims"]):
+                owners.setdefault(tid, task)
+        for tid, task in owners.items():
+            claims = list(task["claims"])
+            claims.extend({"path": p, "kind": "starting"} for p in reserved.get(tid, ()))
+            if claims:
+                yield task, claims
+
     async def git(self, method, *args, **kwargs):
         guards = self.guards.get()
         def check():
@@ -104,11 +118,7 @@ class Workspaces:
     def check_claims(self, roots):
         if any(intersects(roots, other) for other in self.busy.values()):
             raise BridgeError("workspace_busy", "Another repository operation is in progress")
-        for task in self.store.rows("SELECT data FROM tasks WHERE status!='archived'"):
-            claims = list(task["claims"])
-            claims += [{"path": p, "kind": "starting"} for p in self.service.reserved.get(task["task_id"], [])]
-            if not claims:
-                continue
+        for task, claims in self.active_claims():
             paths = [c["path"] for c in claims]
             held = [*task.get("_repo_scope", []), *scope(paths)]
             if intersects(roots, held):

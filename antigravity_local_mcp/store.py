@@ -1,9 +1,7 @@
 """Private SQLite journal. The broker event loop owns one connection."""
-import base64
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import sys
 import time
@@ -13,13 +11,15 @@ from functools import wraps
 from pathlib import Path
 
 from . import retention
+from .artifact_pages import ArtifactPages, encoded_content
 from .errors import BridgeError
 from .path_identity import identity_keys, path_key, same_path
 from .security import has_redaction, json_text, preview, private_dir, private_file, public_result
 
 # v4 protects private pending_io payloads from older stderr writers. v5 adds
 # task-bound operation receipts, durable checkout intents and deletion work.
-SCHEMA_VERSION = 5
+# v6 keeps admission indexes in step with the task JSON on every write.
+SCHEMA_VERSION = 6
 APPLICATION_ID = 0x41474D43
 DDL = (
     "CREATE TABLE projects(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, data TEXT NOT NULL)",
@@ -37,6 +37,26 @@ WORKTREE_TABLES = (
     "CREATE TABLE worktree_plans(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
     "CREATE TABLE project_artifacts(project TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project,digest))",
 )
+ADMISSION_INDEXES = {
+    "tasks_claims": "ON tasks(has_claims) WHERE has_claims=1 AND status!='archived'",
+    "tasks_recovery": "ON tasks(status) WHERE status IN ('needs_resume','uncertain')",
+    "tasks_offers": "ON tasks(offer_key,created DESC) WHERE offer_key IS NOT NULL",
+}
+
+
+def offer_key(task, identity):
+    # Only a candidate selector. Verify the original fields before using an offer.
+    return hashlib.sha256(json_text([task["workdir"], task["agent"], identity]).encode()).digest()
+
+
+def admission_keys(task):
+    # Completed and interrupted turns may retain background or cleanup claims.
+    if not isinstance(task["claims"], list):
+        raise BridgeError("state_invalid", "Cannot index stored workspace claims")
+    identity = task.get("_agy_identity")
+    offer = (offer_key(task, identity) if identity and task["session_id"] is not None
+             and task["engine"] == "acp" else None)
+    return int(bool(task["claims"])), offer
 
 
 def transactional(function):
@@ -51,6 +71,7 @@ def transactional(function):
 class Store:
     def __init__(self, directory):
         self.directory = Path(directory)
+        self._artifact_pages = ArtifactPages()
         private_dir(self.directory)
         for name in ("artifacts", "logs", "scratch", "schemas"):
             private_dir(self.directory / name)
@@ -84,6 +105,10 @@ class Store:
                 expected.add("worktree_cleanup")
                 if "task" not in {r[1] for r in self.db.execute("PRAGMA table_info(operations)")}:
                     raise BridgeError("state_invalid", "Missing task ownership for operation receipts")
+            if version >= 6:
+                if not {"has_claims", "offer_key"} <= {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}:
+                    raise BridgeError("state_invalid", "Missing task admission fields")
+                self.admission_indexes()
             if (version and (application != APPLICATION_ID or not expected <= tables)) or (not version and (tables or application)):
                 raise BridgeError("state_invalid", "Unexpected database format")
             self.db.execute("PRAGMA journal_mode=WAL")
@@ -115,12 +140,47 @@ class Store:
                     self.db.execute(f"PRAGMA application_id={APPLICATION_ID}")
                     if version < 4:
                         self.db.execute("PRAGMA user_version=4")
-                    for tid in retention.migrate(self.db):
-                        self.db.execute("DELETE FROM pending_io WHERE task=?", (tid,))
-                        retention.task_files(self, tid)
+                    if version < 5:
+                        for tid in retention.migrate(self.db):
+                            self.db.execute("DELETE FROM pending_io WHERE task=?", (tid,))
+                            retention.task_files(self, tid)
+                        self.db.execute("PRAGMA user_version=5")
+                    self.migrate_admission()
                     self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         except sqlite3.DatabaseError as exc:
             raise BridgeError("state_invalid", "Cannot open the Antigravity bridge database") from exc
+
+    def migrate_admission(self):
+        """Backfill in bounded batches, preserving the original records and revisions."""
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
+        if "has_claims" not in columns:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN has_claims INTEGER NOT NULL DEFAULT 1 CHECK(has_claims IN (0,1))")
+        if "offer_key" not in columns:
+            self.db.execute("ALTER TABLE tasks ADD COLUMN offer_key BLOB")
+        last = None
+        while True:
+            query = "SELECT rowid,data FROM tasks" + ("" if last is None else " WHERE rowid>?")
+            rows = self.db.execute(query + " ORDER BY rowid LIMIT 64", () if last is None else (last,)).fetchall()
+            if not rows:
+                break
+            try:
+                self.db.executemany("UPDATE tasks SET has_claims=?,offer_key=? WHERE rowid=?",
+                                    ((*admission_keys(json.loads(raw)), rid) for rid, raw in rows))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise BridgeError("state_invalid", "Cannot index a stored task") from exc
+            last = rows[-1][0]
+        self.admission_indexes(create=True)
+
+    def admission_indexes(self, *, create=False):
+        # INDEXED BY makes the plans a hard dependency. Reject a partial restore
+        # at open, before any workspace or native preflight can proceed.
+        indexes = dict(self.db.execute("SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='tasks'"))
+        for name, definition in ADMISSION_INDEXES.items():
+            sql = f"CREATE INDEX {name} {definition}"
+            if create and name not in indexes:
+                self.db.execute(sql)
+            elif indexes.get(name) != sql:
+                raise BridgeError("state_invalid", "Missing or invalid task admission index")
 
     @contextmanager
     def atomic(self):
@@ -221,9 +281,35 @@ class Store:
             task["redacted"] = True
         task["revision"] += 1
         task["updated_at"] = time.time()
-        self.db.execute("""INSERT INTO tasks VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-            session=excluded.session,status=excluded.status,data=excluded.data""",
-            (task["task_id"], task["session_id"], task["status"], task["created_at"], json_text(task)))
+        self.db.execute("""INSERT INTO tasks(id,session,status,created,data,has_claims,offer_key)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET session=excluded.session,
+            status=excluded.status,data=excluded.data,has_claims=excluded.has_claims,offer_key=excluded.offer_key""",
+            (task["task_id"], task["session_id"], task["status"], task["created_at"], json_text(task),
+             *admission_keys(task)))
+
+    def claimants(self, reserved):
+        """Read actual claimants and reserved IDs in original blocker order."""
+        query = """SELECT data,rowid AS ordinal FROM tasks INDEXED BY tasks_claims
+            WHERE has_claims=1 AND status!='archived'"""
+        if reserved:
+            params = ",".join("?" for _ in reserved)
+            query += f""" UNION ALL SELECT data,rowid FROM tasks
+                WHERE id IN ({params}) AND has_claims=0 AND status!='archived'"""
+        return self.rows(query + " ORDER BY ordinal", *reserved)
+
+    def previous_offer(self, task, identity):
+        """Most recently created matching ACP session, including archived ones."""
+        query = """SELECT data,session FROM tasks INDEXED BY tasks_offers
+            WHERE offer_key=? AND session IS NOT NULL ORDER BY created DESC,rowid"""
+        try:
+            for raw, session in self.db.execute(query, (offer_key(task, identity),)):
+                old = json.loads(raw)
+                if (old["workdir"] == task["workdir"] and old["agent"] == task["agent"] and old["engine"] == "acp"
+                        and old["session_id"] == session and old.get("_agy_identity") == identity):
+                    return old
+        except (sqlite3.DatabaseError, KeyError, TypeError, ValueError) as exc:
+            raise BridgeError("state_invalid", "Cannot read a stored model offer") from exc
+        return None
 
     def unregister_project(self, project_id, checkout_id):
         with self.atomic():
@@ -419,15 +505,8 @@ class Store:
                               retryable=True)
         return path
 
-    @staticmethod
-    def artifact_page(stream, digest, offset, limit):
-        data = stream.read()
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise BridgeError("state_invalid", "Stored artifact does not match its SHA-256")
-        text, encoding = encoded_content(data)
-        end = min(len(text), offset + limit)
-        return {"artifact_id": digest, "sha256": digest, "encoding": encoding, "offset": offset, "content": text[offset:end],
-                "total_chars": len(text), "next_offset": end if end < len(text) else None}
+    def artifact_page(self, stream, digest, offset, limit):
+        return self._artifact_pages.read(stream, digest, offset, limit)
 
     def forget(self, task_id, *, failed_import=False):
         with self.atomic():
@@ -439,12 +518,3 @@ class Store:
             retention.task_files(self, task_id)
         retention.drain(self, task_id)
         return result
-
-
-def encoded_content(data):
-    if not re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", data):
-        try:
-            return data.decode("utf-8"), "utf-8"
-        except UnicodeDecodeError:
-            pass
-    return base64.b64encode(data).decode("ascii"), "base64"
