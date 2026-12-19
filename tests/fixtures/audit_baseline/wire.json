@@ -1,0 +1,190 @@
+{
+  "commit": "83c901e9641b27ab2b469aefc6d6e1947a98ac91",
+  "revisions": {
+    "2024-11-05": {
+      "structured": false,
+      "catalog_sha256": "f149e24e91ba60665463349494753385ead589eca1f0d4f04d8e9eb533062386",
+      "compact_bytes": 21013,
+      "default_array_bytes": 22504
+    },
+    "2025-03-26": {
+      "structured": false,
+      "catalog_sha256": "f149e24e91ba60665463349494753385ead589eca1f0d4f04d8e9eb533062386",
+      "compact_bytes": 21013,
+      "default_array_bytes": 22504
+    },
+    "2025-06-18": {
+      "structured": true,
+      "catalog_sha256": "d325d9124a84d3b58dc4a851541c11932c4ee4ab9a3fcbb2f2893f935791b31f",
+      "compact_bytes": 36780,
+      "default_array_bytes": 39900
+    },
+    "2025-11-25": {
+      "structured": true,
+      "catalog_sha256": "d325d9124a84d3b58dc4a851541c11932c4ee4ab9a3fcbb2f2893f935791b31f",
+      "compact_bytes": 36780,
+      "default_array_bytes": 39900
+    }
+  },
+  "initialize": {
+    "capabilities": {"tools": {"listChanged": false}},
+    "serverInfo": {"name": "antigravity-mcp", "version": "0.1.2"},
+    "instructions": "Watch the task_id from agy_start with agy_events and use agy_review_request for human approvals. Choose a new request_id (alias operation_id) for each operation and reuse it only for an identical call. For agy_respond and agy_review_request, request_id (alias pending_request_id) comes from agy_events or agy_requests. Inspect uncertain results with agy_get before sending new work. Check the turn status and evidence for the coding outcome even when the read returns ok=true."
+  },
+  "responses": [
+    {
+      "name": "agy_projects",
+      "arguments": {},
+      "result": {"ok": true, "result_version": 1, "projects": [], "has_more": false}
+    },
+    {
+      "name": "agy_list",
+      "arguments": {},
+      "result": {"ok": true, "result_version": 1, "tasks": [], "has_more": false}
+    },
+    {
+      "name": "agy_events",
+      "arguments": {"cursor": 0},
+      "result": {
+        "ok": true,
+        "result_version": 1,
+        "events": [],
+        "cursor": 0,
+        "has_more": false,
+        "tasks": [],
+        "pending_requests": []
+      }
+    },
+    {
+      "name": "agy_requests",
+      "arguments": {},
+      "result": {"ok": true, "result_version": 1, "requests": [], "cursor": 0, "has_more": false}
+    },
+    {
+      "name": "agy_list",
+      "arguments": {"unexpected": false},
+      "result": {
+        "ok": false,
+        "result_version": 1,
+        "error": {
+          "code": "invalid_arguments",
+          "message": "arguments: unknown field unexpected",
+          "retryable": false,
+          "uncertain": false,
+          "next_steps": [],
+          "ids": {}
+        }
+      }
+    },
+    {
+      "name": "agy_get",
+      "arguments": {"task_id": "missing"},
+      "result": {
+        "ok": false,
+        "result_version": 1,
+        "error": {
+          "code": "not_found",
+          "message": "No matching local record",
+          "retryable": false,
+          "uncertain": false,
+          "next_steps": [],
+          "ids": {"task_id": "missing"}
+        }
+      }
+    },
+    {
+      "name": "agy_status",
+      "arguments": {},
+      "result": {
+        "ok": true,
+        "result_version": 1,
+        "agy_path": "<fake-agy>",
+        "version": "1.5.13",
+        "compatibility": "tested",
+        "acp_available": true,
+        "acp_flags": ["--add-dir", "--agent", "--disable-telemetry", "--sandbox"],
+        "signed_in": true,
+        "sign_in_reason": "agy answered /model.",
+        "tier": null,
+        "broker": {"pid": 1, "version": "0.1.2", "fingerprint": "<state>"},
+        "live_sessions": 0,
+        "max_live_sessions": 4,
+        "approval_relay": false,
+        "worktrees": true,
+        "pending_requests": [],
+        "requests_cursor": 0,
+        "requests_has_more": false,
+        "cursor": 0
+      }
+    },
+    {
+      "name": "agy_models",
+      "arguments": {},
+      "result": {
+        "ok": true,
+        "result_version": 1,
+        "models": [
+          {"id": "gemini-3.8-flash-low", "name": "Gemini 3.8 Flash (Low)"},
+          {"id": "gemini-3.8-flash-medium", "name": "Gemini 3.8 Flash (Medium)"}
+        ],
+        "defaults": {
+          "model": {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash", "effort": "low", "is_default": true},
+          "effort": {"adjustable": true, "current": "low", "available": ["low", "medium", "high"]}
+        }
+      }
+    },
+    {
+      "name": "agy_usage",
+      "arguments": {},
+      "result": {
+        "ok": true,
+        "result_version": 1,
+        "groups": [
+          {
+            "name": "Gemini",
+            "description": "Model quota",
+            "buckets": [
+              {
+                "id": "flash",
+                "name": "Flash",
+                "description": "Flash quota",
+                "window": "weekly",
+                "remaining_fraction": 0.75,
+                "reset_time": "2026-11-23T00:00:00Z"
+              }
+            ]
+          }
+        ],
+        "credits": null,
+        "credits_error": "/credits failed: credit balance unavailable"
+      }
+    },
+    {
+      "name": "agy_agents",
+      "arguments": {},
+      "result": {
+        "ok": true,
+        "result_version": 1,
+        "agents": [
+          {"name": "reviewer", "raw": "reviewer\tReview changes", "description": "Review changes"},
+          {
+            "name": "researcher",
+            "raw": "researcher\tInvestigate a question",
+            "description": "Investigate a question"
+          }
+        ]
+      }
+    }
+  ],
+  "first_client_argv": [
+    ["--version"],
+    ["acp", "--help"],
+    ["-p", "/model", "--output-format", "json"],
+    ["models"],
+    ["-p", "/model", "--output-format", "json"],
+    ["-p", "/effort", "--output-format", "json"],
+    ["-p", "/usage", "--output-format", "json"],
+    ["-p", "/credits", "--output-format", "json"],
+    ["agents"]
+  ]
+}

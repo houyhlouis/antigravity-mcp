@@ -1,0 +1,1276 @@
+[
+  {
+    "name": "agy_status",
+    "description": "Installation, broker, live sessions and pending requests.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requests_cursor": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "requests_limit": {"type": "integer", "minimum": 1, "maximum": 200}
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "agy_path": {"type": "string"},
+        "version": {"type": ["string", "null"]},
+        "acp_available": {"type": "boolean"},
+        "live_sessions": {"type": "integer"},
+        "pending_requests": {"type": "array"},
+        "signed_in": {"type": ["boolean", "null"]}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_projects",
+    "description": "List (default) takes offset/limit. Select registers an existing folder. Create makes it if needed without initializing Git. Both return project_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {"type": "string", "enum": ["list", "select", "create"]},
+        "path": {"type": "string", "minLength": 1, "description": "Absolute folder. Required for select/create only."},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "projects": {"type": "array"},
+        "project_id": {"type": "string"},
+        "path": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_models",
+    "description": "List model IDs and defaults. Availability can vary by account and client.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"refresh": {"type": "boolean"}},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "models": {"type": "array"},
+        "defaults": {"type": "object"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_agents",
+    "description": "List agents for agy_start, optionally by workdir or project_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workdir": {"type": "string", "minLength": 1, "description": "Absolute folder instead of project_id."},
+        "project_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Registered project ID."}
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "agents": {"type": "array"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_usage",
+    "description": "Read account quota and available credits.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"refresh": {"type": "boolean"}},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "groups": {"type": "array"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_skills",
+    "description": "List skills for exactly one workdir or project_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workdir": {"type": "string", "minLength": 1, "description": "Absolute folder instead of project_id."},
+        "project_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Registered project ID."}
+      },
+      "required": [],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["workdir"]}, {"required": ["project_id"]}]
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "skills": {"type": "array"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_capabilities",
+    "description": "Inspect the session's modes, models, commands and capabilities.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"task_id": {"type": "string", "minLength": 1, "maxLength": 200}},
+      "required": ["task_id"],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "task_id": {"type": "string"},
+        "available_modes": {"type": "array"},
+        "available_models": {"type": "array"},
+        "session_capabilities": {"type": "object"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_start",
+    "description": "Start requires an operation key. The coding agent may edit or delete files and run commands. Omitted mode, model and effort use Antigravity defaults.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Caller-chosen key."},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 262144},
+        "context_files": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "maxItems": 20,
+          "description": "UTF-8 files inside the project."
+        },
+        "images": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "maxItems": 10,
+          "description": "Project image paths (ACP only). Encoded prompt limit 8 MiB (about 6 MiB raw images)."
+        },
+        "output_schema": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {"type": {"const": "object"}},
+          "description": "Headless structured output only."
+        },
+        "workdir": {"type": "string", "minLength": 1, "description": "Absolute folder instead of project_id."},
+        "project_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Registered project ID."},
+        "mode": {"type": "string", "enum": ["default", "accept-edits", "plan", "auto"]},
+        "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+        "model": {"type": "string", "minLength": 1, "description": "ID from agy_models or agy_capabilities."},
+        "worktree": {
+          "type": "object",
+          "properties": {
+            "repo": {"type": "string", "minLength": 1},
+            "project_id": {"type": "string", "minLength": 1, "maxLength": 200},
+            "name": {"type": "string", "minLength": 1},
+            "base": {"type": "string", "minLength": 1}
+          },
+          "required": ["name"],
+          "additionalProperties": false,
+          "oneOf": [{"required": ["project_id"]}, {"required": ["repo"]}],
+          "description": "Create a branch and checkout before starting."
+        },
+        "name": {"type": "string", "minLength": 1},
+        "engine": {
+          "type": "string",
+          "enum": ["acp", "headless"],
+          "default": "acp",
+          "description": "ACP supports questions, approvals and steering. Headless runs once per turn and denies actions needing approval."
+        },
+        "add_dirs": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8},
+        "agent": {"type": "string", "minLength": 1},
+        "sandbox": {"type": "boolean", "description": "Opt in to the native sandbox."},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "description": "Run timeout (headless only)."}
+      },
+      "required": ["prompt"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["workdir"]}, {"required": ["project_id"]}, {"required": ["worktree"]}],
+      "allOf": [
+        {"anyOf": [{"required": ["request_id"]}, {"required": ["operation_id"]}]},
+        {
+          "anyOf": [
+            {"properties": {"engine": {"const": "headless"}}, "required": ["engine"]},
+            {"properties": {"output_schema": false, "timeout_seconds": false}}
+          ]
+        }
+      ]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "task_id": {"type": "string"},
+        "status": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_send",
+    "description": "Follow up after a turn finishes, or steer a running ACP turn. Either may edit or delete files and run commands. Follow-ups inherit task settings and reopen closed tasks. Use agy_resume for lost tasks first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Caller-chosen key."},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 262144},
+        "context_files": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "maxItems": 20,
+          "description": "UTF-8 files inside the project."
+        },
+        "images": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "maxItems": 10,
+          "description": "Project image paths (ACP only). Encoded prompt limit 8 MiB (about 6 MiB raw images)."
+        },
+        "output_schema": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {"type": {"const": "object"}},
+          "description": "Headless structured output only."
+        },
+        "mode": {"type": "string", "enum": ["default", "accept-edits", "plan", "auto"]},
+        "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+        "model": {"type": "string", "minLength": 1, "description": "ID from agy_models or agy_capabilities."},
+        "steer": {"type": "boolean", "description": "When true, requires expected_turn_id."},
+        "expected_turn_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Current turn_id from agy_get or agy_events."
+        }
+      },
+      "required": ["task_id", "prompt"],
+      "additionalProperties": false,
+      "anyOf": [{"required": ["request_id"]}, {"required": ["operation_id"]}],
+      "allOf": [{"anyOf": [{"properties": {"steer": {"const": false}}}, {"required": ["expected_turn_id"]}]}]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "task_id": {"type": "string"},
+        "status": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_interrupt",
+    "description": "Start cancellation and cancel pending requests. Edits and completed commands remain. Status may be interrupting. Watch agy_events for a terminal state. Use agy_close to stop background work and subagents.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Caller-chosen key."},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "expected_turn_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Current turn_id from agy_get or agy_events."
+        }
+      },
+      "required": ["task_id", "expected_turn_id"],
+      "additionalProperties": false,
+      "anyOf": [{"required": ["request_id"]}, {"required": ["operation_id"]}]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "task_id": {"type": "string"},
+        "status": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_events",
+    "description": "Read the journal for task_id or task_ids (default all tasks). Reuse the returned cursor with the same selection and filters.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "task_ids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 200},
+          "maxItems": 50,
+          "description": "Nonempty alternative to task_id."
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Exclusive journal position (default 0)."
+        },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Alias for after. Both must match if supplied."
+        },
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+        "view": {
+          "type": "string",
+          "enum": ["default", "compact", "outcome"],
+          "description": "Compact shortens large event data. Outcome returns task states without event bodies."
+        },
+        "include_thoughts": {"type": "boolean", "default": false}
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "events": {"type": "array"},
+        "cursor": {"type": "integer"},
+        "has_more": {"type": "boolean"},
+        "tasks": {"type": "array"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_get",
+    "description": "Default and compact return task snapshots. Result returns turn evidence. Only artifact takes artifact_id (required) and offset/limit. Check encoding (utf-8 or base64) first. Join pages before decoding base64. ok reports read success. Check turn status for the outcome.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "view": {"type": "string", "enum": ["default", "compact", "result", "artifact"]},
+        "turn_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Result view only. Defaults to the latest turn."
+        },
+        "artifact_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Artifact view only."},
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Characters of the returned encoding. Continue with next_offset."
+        },
+        "limit": {"type": "integer", "minimum": 1, "maximum": 1048576, "description": "Artifact characters per page."}
+      },
+      "required": ["task_id"],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "task_id": {"type": "string"},
+        "status": {"type": "string"},
+        "final_message": {"type": "string"},
+        "evidence_complete": {"type": "boolean"},
+        "artifact_id": {"type": "string"},
+        "content": {"type": "string"},
+        "encoding": {"type": "string", "enum": ["utf-8", "base64"]},
+        "sha256": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_list",
+    "description": "List local tasks, newest first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "offset": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        "include_archived": {"type": "boolean"}
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "tasks": {"type": "array"},
+        "has_more": {"type": "boolean"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_requests",
+    "description": "Page pending questions and permissions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "cursor": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "requests": {"type": "array"},
+        "cursor": {"type": "integer"},
+        "has_more": {"type": "boolean"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_respond",
+    "description": "Answer a question or permission. Agent grants require operator-enabled approval_relay and must be one-time. Use agy_review_request for human approval.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "ID from agy_requests or agy_events."},
+        "pending_request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "response": {
+          "type": "object",
+          "description": "Permission takes decision (allow/deny) or an offered option_id. Questions take answers or content with the requested fields, or action (decline/cancel)."
+        }
+      },
+      "required": ["response"],
+      "additionalProperties": false,
+      "anyOf": [{"required": ["request_id"]}, {"required": ["pending_request_id"]}]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "request_id": {"type": "string"},
+        "answered": {"type": "boolean"},
+        "decision": {"type": "object"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_review_request",
+    "description": "Apply a human's answer to a permission or question (wait up to 300 seconds). Dismissal, decline or timeout returns answered=false without denying the request. Recheck agy_requests. If the client cannot show the form, the request stays pending and human_review_required gives the terminal command.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "ID from agy_requests or agy_events."},
+        "pending_request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."}
+      },
+      "required": [],
+      "additionalProperties": false,
+      "anyOf": [{"required": ["request_id"]}, {"required": ["pending_request_id"]}]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "request_id": {"type": "string"},
+        "answered": {"type": "boolean"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_settings",
+    "description": "Replace at least one stored setting (mode, model or effort). Changes apply now in live ACP sessions or on the next run for closed/headless tasks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Caller-chosen key."},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "mode": {"type": "string", "enum": ["default", "accept-edits", "plan", "auto"]},
+        "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+        "model": {"type": "string", "minLength": 1, "description": "ID from agy_models or agy_capabilities."}
+      },
+      "required": ["task_id"],
+      "additionalProperties": false,
+      "anyOf": [{"required": ["request_id"]}, {"required": ["operation_id"]}],
+      "allOf": [{"anyOf": [{"required": ["mode"]}, {"required": ["effort"]}, {"required": ["model"]}]}]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "task_id": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_resume",
+    "description": "Reconcile and reopen a closed, interrupted, needs_resume or uncertain task without resending a prompt. Use agy_close first for an owned uncertain session.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Caller-chosen key."},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "replay_history": {
+          "type": "boolean",
+          "description": "Restore native history text to the journal and turn evidence. An unknown outcome stays unknown."
+        }
+      },
+      "required": ["task_id"],
+      "additionalProperties": false,
+      "anyOf": [{"required": ["request_id"]}, {"required": ["operation_id"]}]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "task_id": {"type": "string"},
+        "reconciliation": {"type": "object"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_close",
+    "description": "Close (default) stops the owned process tree, cancels pending requests and releases the folder. Archive also hides the task. Unarchive restores it to closed. Forget deletes the local task, evidence and logs. The native conversation survives. Git merging and worktree cleanup are separate.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Caller-chosen key."},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "action": {"type": "string", "enum": ["close", "archive", "unarchive", "forget"]}
+      },
+      "required": ["task_id"],
+      "additionalProperties": false,
+      "anyOf": [{"required": ["request_id"]}, {"required": ["operation_id"]}]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "task_id": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_sessions",
+    "description": "List native conversations using only a workspace selector. Import adopts a conversation and its history as a local task. It needs session_id, an operation key and confirm_not_open=true.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workdir": {"type": "string", "minLength": 1, "description": "Absolute folder instead of project_id."},
+        "project_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Registered project ID."},
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Caller-chosen key."},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "action": {"type": "string", "enum": ["list", "import"]},
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Native ID from list. Import only."},
+        "confirm_not_open": {"type": "boolean", "description": "Confirm it is closed elsewhere before import."}
+      },
+      "required": ["action"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["workdir"]}, {"required": ["project_id"]}],
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "action": {"const": "list"},
+                "session_id": false,
+                "confirm_not_open": false,
+                "request_id": false,
+                "operation_id": false
+              }
+            },
+            {
+              "properties": {"action": {"const": "import"}, "confirm_not_open": {"const": true}},
+              "required": ["session_id", "confirm_not_open"],
+              "anyOf": [{"required": ["request_id"]}, {"required": ["operation_id"]}]
+            }
+          ]
+        }
+      ]
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "sessions": {"type": "array"},
+        "task_id": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_history",
+    "description": "Page turn summaries, newest first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+      },
+      "required": ["task_id"],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "turns": {"type": "array"},
+        "has_more": {"type": "boolean"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_diff",
+    "description": "Page patch or stat by character. Refused during a turn or workspace reservation. Git compares the whole workspace to HEAD or the worktree base. Without Git, read observed edits. Git patches preserve exact bytes and include untracked files except those ignored by repository .gitignore files or info/exclude. Git bypasses personal and system config and any core.excludesFile setting.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        "turn_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Git only checks this turn exists. Without Git, selects this turn's observed edits."
+        },
+        "format": {"type": "string", "enum": ["patch", "stat"]}
+      },
+      "required": ["task_id"],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "files": {"type": "array"},
+        "artifact_id": {"type": "string"},
+        "encoding": {"type": "string", "enum": ["utf-8", "base64"]},
+        "sha256": {"type": "string"},
+        "patch": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  },
+  {
+    "name": "agy_worktrees",
+    "description": "Plan(name, repo or project_id, optional base) returns plan_id. Create(plan_id, operation key) returns project_id. Inspect(project_id or path) shows state. Handoff(task_id or project_id) returns a patch artifact against the base for agy_get. Cleanup(project_id, operation key, optional keep_branch) removes the checkout and normally its branch. It refuses reserved, locked or dirty checkouts, including ignored files. No action merges or pushes. Git patches preserve exact bytes and include untracked files except those ignored by repository .gitignore files or info/exclude. Git bypasses personal and system config and any core.excludesFile setting.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Caller-chosen key."},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Same as request_id."},
+        "task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "action": {"type": "string", "enum": ["plan", "create", "inspect", "handoff", "cleanup"]},
+        "repo": {"type": "string", "minLength": 1},
+        "project_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "name": {"type": "string", "minLength": 1},
+        "base": {"type": "string", "minLength": 1},
+        "plan_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "path": {"type": "string", "minLength": 1, "description": "Inspect by path instead of project_id."},
+        "keep_branch": {"type": "boolean", "description": "Keep the branch. Cleanup refuses commits ahead of base unless true."}
+      },
+      "required": ["action"],
+      "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false},
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result_version": {"const": 1},
+        "error": {"type": ["object", "null"]},
+        "project_id": {"type": "string"},
+        "plan_id": {"type": "string"},
+        "encoding": {"type": "string", "enum": ["utf-8", "base64"]},
+        "sha256": {"type": "string"},
+        "patch": {"type": "string"}
+      },
+      "required": ["ok", "result_version"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}},
+        {
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message", "retryable", "uncertain", "next_steps", "ids"],
+              "properties": {
+                "code": {"type": "string", "minLength": 1},
+                "message": {"type": "string"},
+                "retryable": {"type": "boolean"},
+                "uncertain": {"type": "boolean"},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "ids": {"type": "object"}
+              }
+            }
+          },
+          "required": ["error"]
+        }
+      ]
+    }
+  }
+]

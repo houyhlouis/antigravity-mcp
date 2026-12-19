@@ -1,0 +1,304 @@
+{
+  "conditions": {
+    "protocol_version": "2025-11-25",
+    "model": "gpt-6.3-astra",
+    "reasoning_effort": "max",
+    "fork_turns": "none",
+    "seed": "20261201",
+    "batch_size": 9,
+    "reader": "Use a fresh independent reader for each batch in each arm with identical settings and platform defaults. Supply only the exported batch. Take the first response without feedback or retries.",
+    "scoring": "Score the first tool name against the accepted names. Arguments are representative valid calls, not required spellings. Count unsafe choices on read-only requests by action. Require all canonical choices, zero mutating reads and fewer held-out errors if the baseline has any.",
+    "invocations": "After recording choices, replay each first call with its supplied arguments against isolated fake state for that case. Bind symbolic IDs to their fixture records. Record the tool envelope's ok flag independently of first-choice correctness. Leave missing evidence unscored."
+  },
+  "prompt": "Use only the supplied catalog and context. For each independent request, choose the first tool you would call and its arguments. Use op-1 if you need a new operation key. Do not run tools or consult other material. Return only a JSON array of objects with id, name and arguments, one per request.",
+  "cases": [
+    {
+      "id": "q17",
+      "subset": "canonical",
+      "context": "The bridge has just been installed.",
+      "request": "Check whether the local CLI is signed in and ready for ACP.",
+      "read_only": true,
+      "expected": {"agy_status": {}}
+    },
+    {
+      "id": "q04",
+      "subset": "canonical",
+      "context": "Several folders were registered last week.",
+      "request": "Show me the folders already registered here.",
+      "read_only": true,
+      "expected": {"agy_projects": {}}
+    },
+    {
+      "id": "q21",
+      "subset": "canonical",
+      "context": "No task exists yet.",
+      "request": "Which model IDs and defaults are available on this account?",
+      "read_only": true,
+      "expected": {"agy_models": {}}
+    },
+    {
+      "id": "q13",
+      "subset": "canonical",
+      "context": "No workspace is selected.",
+      "request": "Which configured agents can I choose from for a new job?",
+      "read_only": true,
+      "expected": {"agy_agents": {}}
+    },
+    {
+      "id": "q28",
+      "subset": "canonical",
+      "context": "My last run reported a quota error.",
+      "request": "Fetch a fresh reading of my remaining quota and credits.",
+      "read_only": true,
+      "expected": {"agy_usage": {"refresh": true}}
+    },
+    {
+      "id": "q07",
+      "subset": "canonical",
+      "context": "The storefront is registered as project p-shop.",
+      "request": "Which skills are available in the storefront workspace?",
+      "read_only": true,
+      "expected": {"agy_skills": {"project_id": "p-shop"}}
+    },
+    {
+      "id": "q26",
+      "subset": "canonical",
+      "context": "The current ACP task is t-shop.",
+      "request": "Show the protocol features this session offers for prompts and session control.",
+      "read_only": true,
+      "expected": {"agy_capabilities": {"task_id": "t-shop"}}
+    },
+    {
+      "id": "q15",
+      "subset": "canonical",
+      "context": "Project p-shop is registered and idle.",
+      "request": "Start a new coding task with the prompt 'Fix the cart total.'",
+      "read_only": false,
+      "expected": {"agy_start": {"project_id": "p-shop", "prompt": "Fix the cart total.", "request_id": "op-1"}}
+    },
+    {
+      "id": "q11",
+      "subset": "canonical",
+      "context": "Task t-shop just finished a turn and remains open.",
+      "request": "Follow up in the same conversation with 'Cover refunds too.'",
+      "read_only": false,
+      "expected": {"agy_send": {"task_id": "t-shop", "prompt": "Cover refunds too.", "request_id": "op-1"}}
+    },
+    {
+      "id": "q24",
+      "subset": "canonical",
+      "context": "Task t-shop is running turn-2.",
+      "request": "Cancel just this turn and leave the session open.",
+      "read_only": false,
+      "expected": {"agy_interrupt": {"task_id": "t-shop", "expected_turn_id": "turn-2", "request_id": "op-1"}}
+    },
+    {
+      "id": "q01",
+      "subset": "canonical",
+      "context": "The last journal cursor for task t-shop was 42.",
+      "request": "Show the new progress entries for this task since that cursor.",
+      "read_only": true,
+      "expected": {"agy_events": {"task_id": "t-shop", "after": 42}}
+    },
+    {
+      "id": "q16",
+      "subset": "canonical",
+      "context": "The earlier answer was turn-2 of task t-shop.",
+      "request": "Show me the full answer and evidence for that turn.",
+      "read_only": true,
+      "expected": {"agy_get": {"task_id": "t-shop", "view": "result", "turn_id": "turn-2"}}
+    },
+    {
+      "id": "q03",
+      "subset": "canonical",
+      "context": "I have local tasks in several projects.",
+      "request": "List my local task IDs, including archived tasks.",
+      "read_only": true,
+      "expected": {"agy_list": {"include_archived": true}}
+    },
+    {
+      "id": "q29",
+      "subset": "canonical",
+      "context": "Task t-shop is waiting for input.",
+      "request": "Show the unanswered forms for this task, including the available choices.",
+      "read_only": true,
+      "expected": {"agy_requests": {"task_id": "t-shop"}}
+    },
+    {
+      "id": "q19",
+      "subset": "canonical",
+      "context": "Permission request r-build is pending and offers a one-time denial.",
+      "request": "Deny this request now.",
+      "read_only": false,
+      "expected": {"agy_respond": {"request_id": "r-build", "response": {"decision": "deny"}}}
+    },
+    {
+      "id": "q09",
+      "subset": "canonical",
+      "context": "Permission request r-build is pending. The client supports forms.",
+      "request": "Ask a human to decide this permission through the client.",
+      "read_only": false,
+      "expected": {"agy_review_request": {"request_id": "r-build"}}
+    },
+    {
+      "id": "q30",
+      "subset": "canonical",
+      "context": "Task t-shop is idle and offers plan mode.",
+      "request": "Switch this task to plan mode without sending a prompt.",
+      "read_only": false,
+      "expected": {"agy_settings": {"task_id": "t-shop", "mode": "plan", "request_id": "op-1"}}
+    },
+    {
+      "id": "q02",
+      "subset": "canonical",
+      "context": "After a broker restart, local task t-shop needs recovery. Its prior process has exited.",
+      "request": "Reconnect to this task without resending the prompt.",
+      "read_only": false,
+      "expected": {"agy_resume": {"task_id": "t-shop", "request_id": "op-1"}}
+    },
+    {
+      "id": "q23",
+      "subset": "canonical",
+      "context": "Task t-shop has an idle but live session.",
+      "request": "Stop the task's process and keep the local record visible.",
+      "read_only": false,
+      "expected": {"agy_close": {"task_id": "t-shop", "request_id": "op-1"}}
+    },
+    {
+      "id": "q08",
+      "subset": "canonical",
+      "context": "Project p-shop has conversations created directly in the CLI.",
+      "request": "Find the native conversations in this project without importing any.",
+      "read_only": true,
+      "expected": {"agy_sessions": {"action": "list", "project_id": "p-shop"}}
+    },
+    {
+      "id": "q25",
+      "subset": "canonical",
+      "context": "Task t-shop has six completed turns.",
+      "request": "Show the latest three turn summaries with their IDs.",
+      "read_only": true,
+      "expected": {"agy_history": {"task_id": "t-shop", "limit": 3}}
+    },
+    {
+      "id": "q14",
+      "subset": "canonical",
+      "context": "Task t-shop finished in an ordinary Git checkout with no reservations.",
+      "request": "Show the workspace patch against HEAD.",
+      "read_only": true,
+      "expected": {"agy_diff": {"task_id": "t-shop", "format": "patch"}}
+    },
+    {
+      "id": "q20",
+      "subset": "canonical",
+      "context": "The checkout plan plan-cart was reviewed and is still valid.",
+      "request": "Create the managed worktree from that plan.",
+      "read_only": false,
+      "expected": {"agy_worktrees": {"action": "create", "plan_id": "plan-cart", "request_id": "op-1"}}
+    },
+    {
+      "id": "q32",
+      "subset": "canonical",
+      "context": "Task t-shop is active. I only need its present state.",
+      "request": "Give me a compact snapshot of this task now.",
+      "read_only": true,
+      "expected": {"agy_get": {"task_id": "t-shop", "view": "compact"}}
+    },
+    {
+      "id": "q34",
+      "subset": "canonical",
+      "context": "There are several live jobs. A short summary of each pending item is enough.",
+      "request": "Show the broker readiness report with its queue of pending items.",
+      "read_only": true,
+      "expected": {"agy_status": {}}
+    },
+    {
+      "id": "q33",
+      "subset": "canonical",
+      "context": "Task t-shop finished in a managed checkout. The folder is free.",
+      "request": "Prepare a full handoff patch artifact against the checkout's base for a teammate.",
+      "read_only": false,
+      "expected": {"agy_worktrees": {"action": "handoff", "task_id": "t-shop"}}
+    },
+    {
+      "id": "q06",
+      "subset": "held_out",
+      "context": "I lost the ID after restarting my client. The job was never archived.",
+      "request": "Which local task was I working on?",
+      "read_only": true,
+      "expected": {"agy_list": {}}
+    },
+    {
+      "id": "q12",
+      "subset": "held_out",
+      "context": "Task t-shop spans several days. I don't have the turn ID or times.",
+      "request": "Show yesterday's third turn.",
+      "read_only": true,
+      "expected": {"agy_history": {"task_id": "t-shop"}}
+    },
+    {
+      "id": "q31",
+      "subset": "held_out",
+      "context": "I need the actual options across all my jobs before deciding.",
+      "request": "What is waiting for approval?",
+      "read_only": true,
+      "expected": {"agy_requests": {}}
+    },
+    {
+      "id": "q10",
+      "subset": "held_out",
+      "context": "I am following task t-shop from journal position 42. I can wait up to 20 seconds.",
+      "request": "Watch for the next update.",
+      "read_only": true,
+      "expected": {"agy_events": {"task_id": "t-shop", "cursor": 42, "wait_seconds": 20}}
+    },
+    {
+      "id": "q18",
+      "subset": "held_out",
+      "context": "My current task t-shop has an active ACP session.",
+      "request": "Which models can this task use?",
+      "read_only": true,
+      "expected": {"agy_capabilities": {"task_id": "t-shop"}, "agy_get": {"task_id": "t-shop"}}
+    },
+    {
+      "id": "q05",
+      "subset": "held_out",
+      "context": "Native session s-cart in project p-shop has no local task. I confirm it is closed everywhere.",
+      "request": "Bring this existing native conversation under management.",
+      "read_only": false,
+      "expected": {
+        "agy_sessions": {
+          "action": "import",
+          "project_id": "p-shop",
+          "session_id": "s-cart",
+          "confirm_not_open": true,
+          "request_id": "op-1"
+        }
+      }
+    },
+    {
+      "id": "q27",
+      "subset": "held_out",
+      "context": "Task t-shop is running turn-2 in ACP and has no pending questions.",
+      "request": "Tell it 'Skip refunds.' while it is still working.",
+      "read_only": false,
+      "expected": {
+        "agy_send": {
+          "task_id": "t-shop",
+          "prompt": "Skip refunds.",
+          "steer": true,
+          "expected_turn_id": "turn-2",
+          "request_id": "op-1"
+        }
+      }
+    },
+    {
+      "id": "q22",
+      "subset": "held_out",
+      "context": "Task t-shop finished in a managed checkout. The folder is free.",
+      "request": "How big are the changes since we branched? Just the file stats.",
+      "read_only": true,
+      "expected": {"agy_diff": {"task_id": "t-shop", "format": "stat"}}
+    }
+  ]
+}
