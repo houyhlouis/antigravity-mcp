@@ -1,5 +1,7 @@
 # Limitations
 
+**English** · [简体中文](limitations.zh-CN.md)
+
 [Back to README](../README.md)
 
 Antigravity MCP uses the official CLI through [`agy acp`](https://antigravity.google/docs/cli/acp/), [headless mode](https://antigravity.google/docs/cli/headless) and documented subcommands. See [Terms of use](../README.md#terms-of-use) for the supported use of the runtime.

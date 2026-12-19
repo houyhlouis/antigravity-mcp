@@ -1,5 +1,7 @@
 # Changelog
 
+**English** · [简体中文](CHANGELOG.zh-CN.md)
+
 All notable changes to this project are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
 ## 0.2.0 (Unreleased)
@@ -46,6 +48,7 @@ The migration preserves registrations, historical IDs and project aliases. Schem
 
 ### Packaging and validation
 
+- Added Simplified Chinese documentation alongside the default English pages and a separate bilingual ZIP export for GitHub Wiki.
 - Restricted the wheel and source distribution to explicit file lists. Both exclude tests. [Release checks](docs/development.md#release-check) now exercise the installed command, source ZIP and a disposable upgrade from v0.1.2 over stdio on all four MCP revisions.
 - Pinned the `v0.1.2` (`83c901e`) wire, routing, and 23-tool catalog baseline in `tests/fixtures/audit_baseline/`.
 - Added the three `repair_contract` suites (cleanup, delivery, in-process lifecycle fault injection), stdio catalog checks, and blind catalog trial helpers (`tests/catalog_trial.py`, `tests/catalog_invocations.py`).

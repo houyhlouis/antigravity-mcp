@@ -1,5 +1,7 @@
 # Development
 
+**English** · [简体中文](development.zh-CN.md)
+
 [Back to README](../README.md) · [Contributing](../CONTRIBUTING.md)
 
 ## Layout

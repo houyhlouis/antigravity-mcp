@@ -1,5 +1,7 @@
 # Antigravity MCP
 
+**English** · [简体中文](README.zh-CN.md)
+
 **Let Claude Code (or another MCP client) hand coding work to Google's Antigravity CLI on your computer, and keep a two-way conversation with it.**
 
 Antigravity MCP is a small local MCP server. It turns the [Antigravity CLI](https://antigravity.google/product/antigravity-cli) (`agy`) on your computer into persistent coding subagents for your main AI agent:

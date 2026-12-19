@@ -1,0 +1,50 @@
+# Antigravity MCP 的可选设置。日常使用无需配置文件。
+# macOS/Linux 上的默认路径为 ~/.config/antigravity-mcp/config.toml，
+# Windows 上为 %APPDATA%\AntigravityMCP\config.toml。可用以下命令指定其他文件。
+#   python3 server.py --config /absolute/path/config.toml serve
+# 请将文件保存在交给 Antigravity 的所有项目文件夹之外，并限制为仅自己可访问
+# （在 macOS/Linux 上使用 chmod 600）。未知的配置项会报错。此文件中的路径
+# 不得以 ~ 开头。请使用绝对路径，agy_binary 和 git_binary 也可填写 PATH 中的
+# 命令名。命令行上的 --config 和工具的文件夹参数会展开开头的 ~。
+# 不会展开 $HOME 或 %USERPROFILE% 等环境变量。
+# 更改设置或登录环境前，请先完成工作，退出所有客户端，
+# 再用原配置停止后台代理进程（broker）。在代理进程停止期间，
+# 完整备份私有状态目录。更改 state_dir 会选用另一个端点，
+# 不会迁移现有任务。更改后请重启所有客户端。
+# 请勿将凭据写入此文件。详见 docs/configuration.zh-CN.md。
+
+# Antigravity CLI 可填写命令名（仅在 PATH 中以绝对路径指定的目录内查找）
+# 或绝对路径。Windows 上必须使用原生的 agy.exe。
+agy_binary = "agy"
+
+# 存放代理进程私有状态的目录，内含数据库、日志和套接字。默认路径如下。
+#   macOS/Linux 使用 ~/.local/state/antigravity-mcp   Windows 使用 %LOCALAPPDATA%\AntigravityMCP
+# state_dir = "/absolute/private/state/antigravity-mcp"
+
+# 可同时运行的 agy 进程数（1-16）。每个进程约占用 230 MB 内存，
+# 并消耗你的 Antigravity 配额。
+max_live_sessions = 4
+
+# 设为 true 后，如果 Antigravity 提供单次授权选项，主智能体可代你批准。
+# Auto 模式独立运行。除非完全信任主智能体，
+# 否则请保留 false。
+approval_relay = false
+
+# agy 进程空闲多少分钟后自动关闭（0 表示从不自动关闭）。
+# 下次调用 agy_send 时会重新打开对话。
+idle_close_minutes = 30
+
+# 智能体自己的后台工作连续多少秒没有更新后才视为已结束。
+background_quiet_seconds = 15
+
+# 连续多少秒没有更新后可发出 possible_subagent_wait 警告。
+# 请用 agy_requests 查看转到父任务会话的问题和权限请求。
+subagent_stall_seconds = 300
+
+# 使用 Git 工作树并行执行任务（需要 Git 2.36 或更高版本）。
+worktrees = true
+# worktree_root = "/home/me/worktrees"
+git_binary = "git"
+
+# 设为 true 后，会为 `agy acp` 添加 Antigravity 文档中的 --disable-telemetry 标志。
+disable_telemetry = false

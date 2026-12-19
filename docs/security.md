@@ -1,5 +1,7 @@
 # Security
 
+**English** · [简体中文](security.zh-CN.md)
+
 [Back to README](../README.md)
 
 Antigravity MCP lets another AI agent drive Antigravity CLI on your computer. This page explains who can do what, what the server protects, and what it cannot protect.

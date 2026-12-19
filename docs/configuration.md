@@ -1,5 +1,7 @@
 # Configuration
 
+**English** · [简体中文](configuration.zh-CN.md)
+
 [Back to README](../README.md)
 
 **No configuration file is needed.** Projects are chosen by the main agent at run time with `agy_projects` or a `workdir` argument, and Antigravity's own settings (models, permission rules, rules files, skills, MCP servers) stay in Antigravity.

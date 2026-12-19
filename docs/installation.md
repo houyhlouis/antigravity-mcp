@@ -1,5 +1,7 @@
 # Installation details
 
+**English** · [简体中文](installation.zh-CN.md)
+
 [Back to README](../README.md)
 
 The [README](../README.md#installation) has the short version. This page covers other MCP clients, notes for each operating system, and installing as a Python package.

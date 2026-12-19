@@ -1,5 +1,7 @@
 # Tool reference
 
+**English** · [简体中文](tools.zh-CN.md)
+
 [Back to README](../README.md) · [Usage guide](usage.md)
 
 The server exposes 23 tools. Arguments are JSON objects and unknown fields are rejected. Results are JSON text and, on MCP 2025-06-18 and newer, also `structuredContent` with a published output schema. There is deliberately no tool for arbitrary shell commands, file access, global settings changes, sign-in or raw ACP calls.

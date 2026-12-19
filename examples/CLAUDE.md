@@ -1,5 +1,7 @@
 # Using the Antigravity subagent
 
+**English** · [简体中文](CLAUDE.zh-CN.md)
+
 Use the `antigravity` MCP server to delegate coding work to Antigravity CLI (`agy`) agents on this computer.
 
 ## Starting work

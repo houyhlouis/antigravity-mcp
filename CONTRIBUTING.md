@@ -1,5 +1,7 @@
 # Contributing
 
+**English** · [简体中文](CONTRIBUTING.zh-CN.md)
+
 Thank you for helping improve Antigravity MCP. The server targets Python 3.11+ on Windows, macOS and Linux and uses only the standard library.
 
 ## Before you open a pull request

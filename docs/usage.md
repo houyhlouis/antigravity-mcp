@@ -1,5 +1,7 @@
 # Usage guide
 
+**English** · [简体中文](usage.zh-CN.md)
+
 [Back to README](../README.md) · [Tool reference](tools.md)
 
 You normally talk to your main agent in plain language. It calls the `agy_` tools. For a new task, the usual sequence is **`agy_start` → `agy_events` → `agy_get` with `view: "result"`**.
