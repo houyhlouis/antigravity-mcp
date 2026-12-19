@@ -8,9 +8,9 @@ from .history import provenance
 from .security import preview
 
 LOST = {"needs_resume", "uncertain"}
-STALL_HINT = ("Antigravity does not forward a native subagent's questions or permission prompts over ACP. "
-              "The subagent may be waiting. Send a follow-up asking the agent to check its subagents, interrupt, "
-              "or close the task. To avoid this, use mode accept-edits or auto, or Antigravity allow rules.")
+STALL_HINT = ("A subagent may be waiting. ACP forwarding of questions and permissions changed in agy 1.5.16. "
+              "Check agy_requests for requests offered to this session. Use agy_review_request for human decisions. "
+              "Inspect the task with agy_get. Use agy_interrupt to cancel an active turn or agy_close to stop background work.")
 
 
 def background():

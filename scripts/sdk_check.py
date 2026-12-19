@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.live_smoke import PROTOCOL, environment, key, require
 from antigravity_local_mcp.platforms import configure_child_watcher
 from antigravity_local_mcp.security import redact
+from tests.test_catalog_wire import wire_cases
 
 
 def passed(name):
@@ -19,6 +20,9 @@ def passed(name):
 
 
 async def exercise(session, work):
+    # Keep this independent validator in the SDK-only environment.
+    from jsonschema import Draft202012Validator
+
     init = await session.initialize()
     # mcp==1.26.0 and the bridge both implement the November 2025 revision.
     require(init.protocolVersion == PROTOCOL, f"Negotiated {init.protocolVersion}, expected {PROTOCOL}")
@@ -33,11 +37,24 @@ async def exercise(session, work):
     require(size < 40000, f"Tool catalog is {size} bytes")
     passed(f"tools/list, 23 structured tools, {size} bytes")
 
-    async def call(name, *, expect=None, **args):
+    inputs, outputs = {}, {}
+    for tool in tools:
+        for group, schema in ((inputs, tool.inputSchema), (outputs, tool.outputSchema)):
+            Draft202012Validator.check_schema(schema)
+            group[tool.name] = Draft202012Validator(schema)
+        for invalid in ({"ok": True, "result_version": 1}, {"ok": False, "result_version": 1, "error": {}}):
+            require(not outputs[tool.name].is_valid(invalid), f"{tool.name} accepts a bare result envelope")
+    passed("23 input and output schemas checked by jsonschema")
+
+    async def call(name, /, *, expect=None, valid=True, **args):
+        tool = "agy_" + name
+        require(inputs[tool].is_valid(args) == valid, f"{name} input schema disagrees on {args}")
         # call_tool performs the SDK's outputSchema validation on structuredContent.
-        reply = await session.call_tool("agy_" + name, args)
+        reply = await session.call_tool(tool, args)
         value = reply.structuredContent
         require(isinstance(value, dict) and value.get("result_version") == 1, f"{name} omitted structuredContent")
+        # SDK clients can skip schema validation for isError replies.
+        require(outputs[tool].is_valid(value), f"{name} returned an invalid output shape")
         require(len(reply.content) == 1 and reply.content[0].type == "text"
                 and json.loads(reply.content[0].text) == value, f"{name} text/structured results differ")
         if expect is None:
@@ -54,10 +71,23 @@ async def exercise(session, work):
     status = await call("status")
     require(status["acp_available"] and status["approval_relay"] is False, "Unexpected ACP or permission configuration")
     passed("agy_status with approval relay disabled")
+    await call("agents", workdir=str(work))
+    await call("skills", workdir=str(work))
+    await call("sessions", action="list", workdir=str(work))
+    require((await call("projects"))["projects"] == [], "Discovery registered a project")
+    cases = list(wire_cases(work))
+    require({name for name, *_ in cases} == names, "Missing tool in the shared input cases")
+    for name, args, valid, error in cases:
+        await call(name[4:], valid=valid, expect=error, **args)
+    passed(f"{len(cases)} schema, selector, action and alias calls")
     project = await call("projects", action="select", path=str(work))
     require(project["project_id"] and Path(project["path"]) == work, "Wrong project selected")
     passed("agy_projects select")
-    started = await call("start", project_id=project["project_id"], request_id=key(), prompt="#fake:permission")
+    op = key()
+    launch = {"project_id": project["project_id"], "prompt": "#fake:permission"}
+    started = await call("start", request_id=op, **launch)
+    for ids in ({"operation_id": op}, {"operation_id": op, "request_id": op}):
+        require(await call("start", **ids, **launch) == started, "Start aliases did not replay the same receipt")
     tid, first = started["task_id"], started["turn_id"]
     require(tid and first, "Missing task and turn IDs")
     passed("agy_start validated by the official SDK")
@@ -84,8 +114,9 @@ async def exercise(session, work):
     perm = await pending(first, "permission")
     rid = perm["request_id"]
     await call("respond", expect="human_review_required", request_id=rid, response={"decision": "allow"})
+    await call("respond", expect="human_review_required", pending_request_id=rid, response={"decision": "allow"})
     passed("agent allow refused with human_review_required")
-    denied = await call("respond", request_id=rid, response={"decision": "deny"})
+    denied = await call("respond", request_id=rid, pending_request_id=rid, response={"decision": "deny"})
     require(denied["answered"] and denied["decision"]["by"] == "agent" and denied["decision"]["option_id"] == "deny",
             "Invalid denial receipt")
     await wait(first, "completed")

@@ -281,18 +281,17 @@ class Service:
         if name == "events":
             return await self.events(a)
         if name in ("models", "agents", "usage", "skills"):
-            cwd = self.checked_project(a)["path"] if ("project_id" in a or "workdir" in a) else None
+            cwd = self.workspaces.discovery_path(a)
             return await self.workers.run(self.native.query, name, cwd, a.get("refresh", False))
         if name == "worktrees":
             return await self.workspaces.worktrees(a)
         if name == "diff":
             return await self.workspaces.diff(a)
         if name == "sessions":
-            project = self.checked_project(a)
             if a["action"] == "list":
                 async with self.list_slots:
-                    return await list_sessions(self, project["path"])
-            return await self.import_session(a, project)
+                    return await list_sessions(self, self.workspaces.discovery_path(a))
+            return await self.import_session(a, self.checked_project(a))
         if name == "status":
             installation = await self.workers.run(self.native.status)
             page = db.pending(cursor=a.get("requests_cursor", 0), limit=a.get("requests_limit", 50))

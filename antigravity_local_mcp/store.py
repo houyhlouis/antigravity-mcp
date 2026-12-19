@@ -155,7 +155,7 @@ class Store:
         existing = self.project_at_path(path)
         return existing["project_id"] if existing else str(uuid.uuid5(uuid.NAMESPACE_URL, path_key(path)))
 
-    def project_at_path(self, path):
+    def project_at_path(self, path, *, merge_aliases=True):
         if sys.platform not in ("win32", "darwin"):
             rows = self.rows("SELECT data FROM projects WHERE path=?", str(path))
             return rows[0] if rows else None
@@ -178,6 +178,8 @@ class Store:
             checkouts = {p.get("checkout_id") for p in matches if p["kind"] == "worktree" and p.get("checkout_id")}
             if len(checkouts) > 1:
                 raise BridgeError("state_conflict", "Conflicting managed checkouts share this path spelling")
+            if not merge_aliases:
+                return primary
             with self.atomic():
                 for other in matches:
                     old, new = other["project_id"], primary["project_id"]
@@ -194,10 +196,10 @@ class Store:
                     self.db.execute("DELETE FROM projects WHERE id=?", (old,))
         return primary
 
-    def project_for_id(self, project_id):
+    def project_for_id(self, project_id, *, merge_aliases=True):
         row = self.one("""SELECT data FROM projects WHERE id=? OR id=(
             SELECT project FROM project_aliases WHERE alias=?)""", project_id, project_id)
-        return self.project_at_path(row["path"]) or row
+        return self.project_at_path(row["path"], merge_aliases=merge_aliases) or row
 
     def project(self, path, worktree=None):
         path = str(path)

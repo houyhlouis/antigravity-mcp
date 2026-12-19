@@ -56,6 +56,18 @@ class Workspaces:
             return self.store.project_for_id(args["project_id"])
         return self.store.project(project_path(self.service.config, args.get("workdir") or args["repo"]))
 
+    def discovery_path(self, args):
+        """Check a native query's scope without registering a folder or merging old IDs."""
+        if "project_id" in args:
+            project = self.store.project_for_id(args["project_id"], merge_aliases=False)
+            return str(project_path(self.service.config, project["path"]))
+        if "workdir" in args:
+            path = project_path(self.service.config, args["workdir"])
+            # Preserve the collision checks on case-insensitive path spellings.
+            self.store.project_at_path(path, merge_aliases=False)
+            return str(path)
+        return None
+
     def check_admission(self, paths):
         if self.busy:
             roots = scope(paths)

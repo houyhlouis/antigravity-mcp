@@ -6,6 +6,7 @@ import uuid
 
 from . import __version__, authority
 from .broker import ensure_broker
+from .catalog_guidance import INSTRUCTIONS
 from .contract import MCP_VERSIONS
 from .dispatch import NoReply
 from .errors import BridgeError
@@ -125,11 +126,7 @@ class MCP:
         self.capabilities = p["capabilities"]
         responses.reply(id=rid, result={"protocolVersion": self.version, "capabilities": {"tools": {"listChanged": False}},
                    "serverInfo": {"name": "antigravity-mcp", "version": __version__},
-                   "instructions": "Watch the task_id from agy_start with agy_events and use agy_review_request for human approvals. "
-                   "Choose a new request_id (alias operation_id) for each operation and reuse it only for an identical call. "
-                   "For agy_respond and agy_review_request, request_id (alias pending_request_id) comes from agy_events or agy_requests. "
-                   "Inspect uncertain results with agy_get before sending new work. "
-                   "Check the turn status and evidence for the coding outcome even when the read returns ok=true."})
+                   "instructions": INSTRUCTIONS})
 
     async def _request(self, method, *, args, **options):
         try:

@@ -327,15 +327,18 @@ class PhaseTwoTaskTests(Harness):
         def capture(**value):
             replies.append(value["result"]["structuredContent"])
         async def exchange(config, method, *, name, args, **extra):
-            return {"content": exact, "encoding": "base64", "sha256": "f"*64}
+            return {"content": exact, "encoding": "base64", "sha256": "f"*64, "artifact_id": "h",
+                    "offset": 0, "next_offset": None, "total_chars": len(exact)}
         async def ensured(config):
             return {}
         with patch.object(adapter, "write", capture), patch("antigravity_local_mcp.mcp.rpc", exchange), \
              patch("antigravity_local_mcp.mcp.ensure_broker", ensured):
             await adapter.call(7, {"name": "agy_get", "arguments": {"task_id": "t", "view": "artifact", "artifact_id": "h"}})
         self.assertEqual(replies[0]["content"], exact)
+        validate(replies[0], BY_NAME["agy_get"]["outputSchema"])
         schema = BY_NAME["agy_start"]["outputSchema"]
-        validate({"ok": True, "result_version": 1, "error": None}, schema)
-        for invalid in ({"ok": False, "result_version": 1, "error": None}, {"ok": False, "result_version": 1, "error": {}}):
+        envelope = {"ok": True, "result_version": 1, "error": None}
+        validate({**envelope, "task_id": "t", "status": "running"}, schema)
+        for invalid in (envelope, {"ok": False, "result_version": 1, "error": None}, {"ok": False, "result_version": 1, "error": {}}):
             with self.assertRaises(BridgeError):
                 validate(invalid, schema)
