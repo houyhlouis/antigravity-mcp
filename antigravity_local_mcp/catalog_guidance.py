@@ -130,6 +130,7 @@ _TURN = "From agy_get or agy_events."
 _PROMPT = {
     "images": "ACP only.",
     "output_schema": "Headless only.",
+    "timeout_seconds": "Headless only. Native --print-timeout for this turn.",
 }
 
 PROPERTY_HELP = {
@@ -143,7 +144,6 @@ PROPERTY_HELP = {
         "request_id": _KEY,
         "worktree": "Create a branch and checkout first.",
         "sandbox": "Native request. Enforcement varies.",
-        "timeout_seconds": "Native headless print timeout.",
     },
     "send": {**_PROMPT, "request_id": _KEY, "expected_turn_id": _TURN},
     "interrupt": {"request_id": _KEY, "expected_turn_id": _TURN},

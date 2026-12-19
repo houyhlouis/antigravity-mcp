@@ -29,14 +29,14 @@ def wire_cases(workdir):
 
 
 class CatalogWireTests(unittest.IsolatedAsyncioTestCase):
-    async def call(self, name, args, *, error=None, valid=True):
+    async def call(self, name, args, *, error=None, valid=True, engine_refusal=False):
         schema = self.tools[name]
         if valid:
             validate(args, schema["inputSchema"])
         else:
             with self.assertRaises(BridgeError):
                 validate(args, schema["inputSchema"])
-        if error == "invalid_arguments":
+        if error == "invalid_arguments" and not engine_refusal:
             with self.assertRaises(BridgeError):
                 arguments(name, args)
         else:
@@ -96,6 +96,9 @@ class CatalogWireTests(unittest.IsolatedAsyncioTestCase):
         turns = (await self.call("agy_history", task))["turns"]
         self.assertEqual([row["turn_id"] for row in turns], [follow["turn_id"], start["turn_id"]])
         await self.operation("agy_close", **task)
+        await self.call("agy_send", {**task, "operation_id": key(), "prompt": "refuse", "timeout_seconds": 17},
+                        error="invalid_arguments", engine_refusal=True)
+        self.assertEqual((await self.call("agy_get", task))["status"], "closed")
         await self.operation("agy_resume", **task)
         await self.operation("agy_close", **task, action="forget")
         imported = await self.operation("agy_sessions", workdir=str(work), action="import",
@@ -103,10 +106,27 @@ class CatalogWireTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(imported["task_id"], task["task_id"])
         await self.operation("agy_close", task_id=imported["task_id"])
 
+    async def exercise_deadline(self, work):
+        first = await self.operation("agy_start", engine="headless", workdir=str(work), prompt="first", timeout_seconds=13)
+        task = {"task_id": first["task_id"]}
+        await self.wait_for(task, "completed")
+        second = await self.operation("agy_send", **task, expected_turn_id=first["turn_id"],
+                                      prompt="#fake:print-timeout", timeout_seconds=17)
+        await self.wait_for(task, "failed")
+        failed = await self.call("agy_get", task)
+        self.assertEqual((failed["error"]["code"], failed["stop_reason"]), ("turn_timeout", "print_timeout"))
+        third = await self.operation("agy_send", **task, expected_turn_id=second["turn_id"], prompt="third")
+        await self.wait_for(task, "completed")
+        result = await self.call("agy_get", {**task, "view": "result", "turn_id": second["turn_id"]})
+        self.assertEqual((result["status"], result["finished_reason"]), ("failed", "print_timeout"))
+        self.assertTrue(result["evidence_complete"])
+        turns = (await self.call("agy_history", task))["turns"]
+        self.assertEqual([t["turn_id"] for t in turns], [third["turn_id"], second["turn_id"], first["turn_id"]])
+
     async def exercise(self, version):
         with environment(dry_run=True) as setup:
             log = setup.root / "native.ndjson"
-            setup.env["FAKE_AGY_LOG"] = str(log)
+            setup.env.update(FAKE_AGY_LOG=str(log), FAKE_AGY_VERSION="1.5.20")
             async with connection(setup, version) as (self.client, _, page):
                 self.structured = version >= "2025-06-18"
                 self.tools = {t["name"]: t for t in page["tools"]}
@@ -124,8 +144,11 @@ class CatalogWireTests(unittest.IsolatedAsyncioTestCase):
                         with self.subTest(name=name, args=args):
                             await self.call(name, args, error=error, valid=valid)
                     await self.exercise_aliases(setup.work)
-                    entries = map(json.loads, log.read_text(encoding="utf-8").splitlines())
+                    await self.exercise_deadline(setup.work)
+                    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
                     self.assertEqual(sum(r.get("method") == "session/prompt" for r in entries), 2)
+                    self.assertEqual([r["message"]["content"] for r in entries if r.get("event") == "user"],
+                                     ["first", "#fake:print-timeout", "third"])
                 finally:
                     await setup.stop()
 

@@ -32,6 +32,17 @@ class CatalogGuidance(Harness):
             self.assertTrue(field.get("description"), (tool, name))
         return fields
 
+    def test_native_deadline_is_an_optional_headless_turn_input(self):
+        for name in ("agy_start", "agy_send"):
+            schema = BY_NAME[name]["inputSchema"]
+            field = schema["properties"]["timeout_seconds"]
+            self.assertEqual((field["type"], field["minimum"]), ("integer", 1))
+            self.assertNotIn("default", field)
+            self.assertNotIn("timeout_seconds", schema["required"])
+            for cue in ("headless", "native", "--print-timeout", "this turn"):
+                self.assertIn(cue, field["description"].lower())
+        self.assertNotIn("timeout_seconds", BY_NAME["agy_settings"]["inputSchema"]["properties"])
+
     async def test_history_offset_selects_an_earlier_turn_for_result(self):
         fields = self.properties("history")
         self.assertEqual((fields["offset"]["default"], fields["limit"]["default"]), (0, 20))

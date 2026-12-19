@@ -68,6 +68,8 @@ def prepare(workdir, args, engine, session_id=None, request_number=1):
                 json_text(args["output_schema"]).encode("utf-8")
             except (ValueError, UnicodeError, RecursionError) as exc:
                 raise BridgeError("invalid_arguments", "output_schema must be valid UTF-8 JSON") from exc
+    elif "timeout_seconds" in args:
+        raise BridgeError("invalid_arguments", "timeout_seconds requires the headless engine")
     elif "output_schema" in args:
         raise BridgeError("invalid_arguments", "output_schema requires the headless engine")
     for name in args.get("context_files", []):

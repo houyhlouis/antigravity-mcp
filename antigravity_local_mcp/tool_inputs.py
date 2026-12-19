@@ -102,8 +102,8 @@ HEADLESS = {"anyOf": [
     {"properties": {"engine": {"const": "acp"}, "timeout_seconds": False, "output_schema": False}},
 ]}
 STEERING = {"anyOf": [{"properties": {"steer": {"const": False}}}, {"required": ["expected_turn_id"]}]}
-SEND_SCHEMA = {"anyOf": [without("output_schema"),
-                         {"properties": {"steer": {"const": False}, "images": {"maxItems": 0}}}]}
+SEND_HEADLESS = {"anyOf": [without("output_schema", "timeout_seconds"),
+                           {"properties": {"steer": {"const": False}, "images": {"maxItems": 0}}}]}
 
 # Keep the single, required-only root choice for clients that flatten alternatives.
 # Additional conditions appear under allOf. Messages accompany their predicates
@@ -115,7 +115,7 @@ CONDITIONS = {
               (HEADLESS, lambda a: "Images require the ACP engine" if a.get("engine") == "headless"
                else "output_schema and timeout_seconds require headless")],
     "send": [(STEERING, "Steering requires expected_turn_id"),
-             (SEND_SCHEMA, lambda a: "output_schema requires the headless engine" if a.get("steer")
+             (SEND_HEADLESS, lambda a: "output_schema and timeout_seconds require headless" if a.get("steer")
               else "Images require the ACP engine")],
     "events": [({"anyOf": [without("task_id"), without("task_ids")]}, "Choose task_id or a nonempty task_ids")],
     "get": [({"oneOf": VIEWS}, view_error)],

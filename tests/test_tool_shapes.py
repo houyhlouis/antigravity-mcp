@@ -50,8 +50,15 @@ def input_cases(workdir):
         "send": (
             [{**send, "request_id": "send", "steer": False, **turn},
              {**send, "operation_id": "structured", "images": [], "output_schema": {"type": "object"}},
+             {**send, "operation_id": "deadline", "timeout_seconds": 17},
+             {**send, "request_id": "timed", "operation_id": "timed", "timeout_seconds": 1, "steer": False,
+              **turn, "images": [], "output_schema": {"type": "object"}},
              {**send, "operation_id": "steer", "steer": True, **turn}],
             [send, {**send, **both, "steer": True},
+             *[{**send, **both, "timeout_seconds": v} for v in (0, -1, True, False, 1.5, "17", None, [], {})],
+             {**send, **both, "steer": True, **turn, "timeout_seconds": 17},
+             {**send, **both, "images": ["attachment.png"], "timeout_seconds": 17},
+             {**send, **both, "engine": "headless", "timeout_seconds": 17},
              {**send, **both, "steer": True, **turn, "output_schema": {"type": "object"}},
              {**send, **both, "images": ["attachment.png"], "output_schema": {"type": "object"}}]),
         "interrupt": ([{**task, **turn, "request_id": "interrupt"}], [{**task, **both}, {**task, **turn}]),
@@ -105,6 +112,8 @@ def input_cases(workdir):
 def conflicts():
     """JSON Schema cannot compare sibling values. The adapter and broker must."""
     yield "agy_events", {"after": 1, "cursor": 2}
+    yield "agy_send", {"task_id": "missing-task", "prompt": "Continue", "timeout_seconds": 17,
+                       "request_id": "a", "operation_id": "b"}
     yield "agy_close", {"task_id": "missing-task", "request_id": "a", "operation_id": "b"}
     yield "agy_review_request", {"request_id": "a", "pending_request_id": "b"}
     yield "agy_respond", {"request_id": "a", "pending_request_id": "b", "response": {"decision": "deny"}}
@@ -212,7 +221,9 @@ class ToolOutputs(unittest.TestCase):
                 name = tool["name"]
                 original = catalog_trial.TOOLS[name]
                 with self.subTest(version=version, name=name):
-                    self.assertEqual(tool["inputSchema"]["properties"].keys(), original["inputSchema"]["properties"].keys())
+                    released = original["inputSchema"]["properties"].keys()
+                    expected = released | {"timeout_seconds"} if name == "agy_send" else released
+                    self.assertEqual(tool["inputSchema"]["properties"].keys(), expected)
                     if version < "2025-06-18":
                         self.assertNotIn("outputSchema", tool)
                         continue

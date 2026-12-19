@@ -57,6 +57,7 @@ def tool(name, props, required=(), *, read=False, destructive=False, choice=None
 
 WORKTREE = {**obj({"repo": TEXT, "project_id": KEY, "name": TEXT, "base": TEXT}, ("name",)), **REPO}
 INPUT = {"prompt": {**TEXT, "maxLength": 262144}, "context_files": array(TEXT, 20), "images": array(TEXT, 10),
+         "timeout_seconds": {"type": "integer", "minimum": 1},
          "output_schema": {"type": "object", "required": ["type"], "properties": {"type": {"const": "object"}}}}
 SETTINGS = {"mode": enum(*MODES), "effort": enum(*EFFORTS), "model": TEXT}
 CATALOG = [
@@ -69,8 +70,7 @@ CATALOG = [
     tool("capabilities", TASK, ("task_id",), read=True),
     tool("start", {**OP, **INPUT, **WORKSPACE, **SETTINGS, "worktree": WORKTREE, "name": TEXT,
                    "engine": {**enum("acp", "headless"), "default": "acp"},
-                   "add_dirs": array(TEXT, 8), "agent": TEXT, "sandbox": BOOL,
-                   "timeout_seconds": {"type": "integer", "minimum": 1}},
+                   "add_dirs": array(TEXT, 8), "agent": TEXT, "sandbox": BOOL},
          ("prompt",), destructive=True, choice=START_LOCATION),
     tool("send", {**TASK, **OP, **INPUT, **SETTINGS, "steer": BOOL, "expected_turn_id": KEY},
          ("task_id", "prompt"), destructive=True, choice=OP_KEYS),
