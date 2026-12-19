@@ -1,7 +1,9 @@
 """v0.1.2 wire captures and the compatibility boundary for future catalogs."""
 import hashlib
 import json
+import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from antigravity_local_mcp import __version__, lifecycle, prompts
@@ -190,6 +192,34 @@ class CatalogTrialTest(unittest.TestCase):
         ):
             with self.subTest(name=name, args=args):
                 self.assertEqual(invocations.refusal(name, args), "outside_fixture")
+
+    def test_replay_has_a_disposable_profile_even_before_harness_setup(self):
+        row = next(r for r in invocations.baseline_choices() if r["id"] == "q17")
+        caller = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
+        setup = invocations.Invocation.asyncSetUp
+        homes = []
+
+        async def observe(case):
+            profile = Path(os.environ["USERPROFILE"])
+            self.assertEqual(profile, Path(os.environ["HOME"]))
+            self.assertEqual(profile, Path.home())
+            self.assertTrue(profile.is_dir())
+            self.assertNotIn(str(profile), caller.values())
+            homes.append(profile)
+            await setup(case)
+            self.assertEqual(Path.home(), case.home)
+            self.assertFalse(profile.is_relative_to(case.root))
+            homes.append(case.home)
+
+        with patch.object(invocations.Invocation, "asyncSetUp", observe):
+            with patch.object(invocations.Invocation, "prepare", side_effect=RuntimeError("Fixture failure")):
+                with self.assertRaisesRegex(RuntimeError, "Fixture failure"):
+                    invocations.replay([row])
+            self.assertEqual({k: os.environ.get(k) for k in caller}, caller)
+            self.assertTrue(invocations.replay([row])[0]["ok"])
+        self.assertEqual({k: os.environ.get(k) for k in caller}, caller)
+        self.assertEqual(len(set(homes)), 4)
+        self.assertFalse(any(path.exists() for path in homes))
 
     def test_replay_separates_invalid_calls_api_errors_and_fixture_failures(self):
         choices = invocations.baseline_choices()

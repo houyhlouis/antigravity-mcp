@@ -363,8 +363,15 @@ class Session:
             self.prompt_done({}, exc, turn_id, steer=steer, sent=False)
             raise
 
-    @transactional
     def prompt_done(self, value, error, turn_id, *, steer=False, sent=True):
+        with self.store.atomic():
+            self._prompt_done(value, error, turn_id, steer, sent)
+        # Buffered updates and the terminal reply may arrive in one read.
+        # Run the scheduled file pass after commit, before pollers see completion.
+        if not self.outstanding:
+            self.journal.flush_artifacts()
+
+    def _prompt_done(self, value, error, turn_id, steer, sent):
         t, j = self.task, self.journal
         if not self.outstanding or t["turn_id"] != turn_id:
             return

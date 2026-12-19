@@ -5,6 +5,7 @@ import stat
 import sys
 from contextlib import AsyncExitStack, contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from antigravity_local_mcp import lifecycle, retention
@@ -223,6 +224,31 @@ class Retention(Harness):
         await self.restart()
         self.assertEqual(await self.forget(tid), forgotten)
         self.assertEqual(self.pending_count(), 0)
+
+    async def test_windows_path_and_handle_must_identify_the_same_generation(self):
+        # Existing Windows receipts record creation time as the fifth field.
+        # Newer fstat can report a different NT change time in st_ctime_ns.
+        fields = dict(st_dev=5, st_ino=91, st_size=7, st_mtime_ns=300)
+        legacy = SimpleNamespace(**fields, st_ctime_ns=100)
+        named = SimpleNamespace(**fields, st_ctime_ns=100, st_birthtime_ns=100)
+        opened = SimpleNamespace(**fields, st_ctime_ns=400, st_birthtime_ns=100)
+        reused = SimpleNamespace(**fields, st_ctime_ns=100, st_birthtime_ns=50)
+        for case, path_info, handle_info, keep in (
+            ("legacy", legacy, legacy, False), ("modern", named, opened, False),
+            ("upgrade", legacy, opened, False), ("reused", named, reused, True),
+        ):
+            with self.subTest(case=case):
+                tid = self.closed()
+                path = self.private("logs", tid + ".stderr.log", b"private")
+                lstat = Path.lstat
+                windows = SimpleNamespace(name="nt", O_RDONLY=os.O_RDONLY, fdopen=os.fdopen,
+                                          scandir=os.scandir, fstat=lambda fd: handle_info)
+                with patch.object(Path, "lstat", lambda p: path_info if p == path else lstat(p)), \
+                        patch.object(retention, "os", windows):
+                    self.assertEqual(retention._stamp(legacy), [5, 91, 7, 300, 100])
+                    await self.forget(tid, "forget-" + case)
+                self.assertEqual(path.exists(), keep)
+                self.assertEqual(self.pending_count(), 0)
 
     async def test_busy_private_files_shared_owners_and_replacements(self):
         tid, other = self.closed(), self.closed()

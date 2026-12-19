@@ -13,12 +13,14 @@ _NAME_PREFIX = "Global\\AntigravityMCP.Job.v1."
 _KILL_ON_JOB_CLOSE = 0x2000
 _QUERY = 0x0004
 _ALREADY_EXISTS, _FILE_NOT_FOUND = 183, 2
+_MORE_DATA = 234
 
 
 def bind_jobs(kernel, bind):
     bind(kernel, "CreateJobObjectW", [ctypes.c_void_p, w.LPCWSTR], w.HANDLE)
     bind(kernel, "OpenJobObjectW", [w.DWORD, w.BOOL, w.LPCWSTR], w.HANDLE)
     bind(kernel, "AssignProcessToJobObject", [w.HANDLE, w.HANDLE], w.BOOL)
+    bind(kernel, "IsProcessInJob", [w.HANDLE, w.HANDLE, ctypes.POINTER(w.BOOL)], w.BOOL)
     bind(kernel, "TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL)
     bind(kernel, "SetInformationJobObject", [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD], w.BOOL)
     bind(kernel, "QueryInformationJobObject", [w.HANDLE, ctypes.c_int, ctypes.c_void_p,
@@ -87,18 +89,35 @@ def job_running(name):
             return False
         raise OSError("Cannot inspect the previous Windows job")
     try:
-        return _active_processes(kernel, handle)
+        return bool(_accounting(kernel, handle).active)
     finally:
         kernel.CloseHandle(handle)
 
 
-def _active_processes(kernel, handle):
-    # JobObjectBasicAccountingInformation = 1. TerminateJobObject alone
-    # does not tell us when every process in the job has exited.
+def _accounting(kernel, handle):
+    # JobObjectBasicAccountingInformation = 1.
     info = _Accounting()
     if not handle or not kernel.QueryInformationJobObject(handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
         raise OSError("Cannot check the Windows job's active process count")
-    return bool(info.active)
+    return info
+
+
+def _member_ids(kernel, handle):
+    """JobObjectBasicProcessIdList = 3, including members of nested jobs."""
+    from .windows import last_error
+    capacity = 16
+    while capacity <= 65536:
+        class Members(ctypes.Structure):
+            _fields_ = [("assigned", ctypes.c_uint32), ("count", ctypes.c_uint32),
+                        ("ids", ctypes.c_size_t * capacity)]
+        members = Members()
+        if kernel.QueryInformationJobObject(handle, 3, ctypes.byref(members), ctypes.sizeof(members), None):
+            if members.assigned == members.count <= capacity:
+                return members.ids[:members.count]
+        elif last_error() != _MORE_DATA:
+            break
+        capacity = max(capacity * 2, members.assigned)
+    raise OSError("Cannot enumerate all Windows job members")
 
 
 class ProcessJob:
@@ -108,6 +127,8 @@ class ProcessJob:
         self.kernel = kernel
         self.handle = handle
         self.name = name
+        self._members = {}
+        self._total = self._snapshot_error = self._required = None
 
     @classmethod
     def assign(cls, process, *, recoverable=False):
@@ -140,16 +161,104 @@ class ProcessJob:
                 kernel.CloseHandle(handle)
         return None
 
+    def _retain_members(self, listed):
+        from .windows import PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE
+        for pid in listed:
+            if pid in self._members:
+                continue
+            # The list can race exit and PID reuse. Only retain read-only
+            # handles whose membership in this exact job can be verified.
+            process = self.kernel.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if process:
+                try:
+                    member = w.BOOL()
+                    if self.kernel.IsProcessInJob(process, self.handle, ctypes.byref(member)) and member.value:
+                        self._members[pid] = process
+                        if self._total is not None:
+                            self._total += 1
+                        continue
+                finally:
+                    if pid not in self._members:
+                        self.kernel.CloseHandle(process)
+        if any(pid not in self._members for pid in listed):
+            raise OSError("Cannot retain a Windows job member for exit verification")
+
+    def _snapshot(self):
+        # Retry a transient query error, a vanished PID or a launch during
+        # enumeration before termination can remove the evidence.
+        for _ in range(3):
+            try:
+                before = _accounting(self.kernel, self.handle)
+                listed = _member_ids(self.kernel, self.handle)
+                if (self._snapshot_error is None and self._total is None
+                        and 0 < before.active == len(set(listed)) <= before.total):
+                    self._required = (before.total, set(listed))
+                self._retain_members(listed)
+                if self._total is None:
+                    if _accounting(self.kernel, self.handle).total != before.total:
+                        raise OSError("Windows job membership changed during inspection")
+                    if self._snapshot_error is not None:
+                        # An earlier stop may already have removed evidence.
+                        # Require verified handles for every lifetime member,
+                        # or every original active member with no later joins.
+                        complete = 0 < before.total == len(self._members)
+                        if self._required is not None:
+                            total, required = self._required
+                            if not required.issubset(self._members):
+                                return
+                            complete = complete or total == before.total
+                        if not complete:
+                            return
+                        self._snapshot_error = None
+                    self._total = before.total
+                return
+            except OSError as exc:
+                error = str(exc)
+        if self._total is None:
+            # Still stop the job. A later empty list cannot recover lost proof.
+            self._snapshot_error = error
+
     def kill(self):
+        if not self.handle:
+            return False
+        # TerminateJobObject initiates asynchronous termination. Job accounting
+        # can already be empty while a helper's process handle is unsignalled.
+        self._snapshot()
         try:
-            return bool(self.handle and self.kernel.TerminateJobObject(self.handle, 1))
+            return bool(self.kernel.TerminateJobObject(self.handle, 1))
         except OSError:
             return False
 
     def running(self):
-        return _active_processes(self.kernel, self.handle)
+        from .windows import WAIT_TIMEOUT
+        if self._snapshot_error is not None:
+            self._snapshot()
+        for pid, process in self._members.items():
+            if process is None:
+                continue
+            status = self.kernel.WaitForSingleObject(process, 0)
+            if status == WAIT_TIMEOUT:
+                continue
+            if status != 0:
+                raise OSError("Cannot verify exit of a Windows job member")
+            self.kernel.CloseHandle(process)
+            self._members[pid] = None
+        if self._snapshot_error is not None:
+            raise OSError(self._snapshot_error)
+        info = _accounting(self.kernel, self.handle)
+        if self._total is not None and info.total != self._total:
+            # A last-moment launch is safe to account for only if we can
+            # still pin every additional process by its own job membership.
+            self._retain_members(_member_ids(self.kernel, self.handle))
+            if info.total != self._total:
+                raise OSError("Windows job membership changed during termination")
+        return bool(info.active or any(self._members.values()))
 
     def close(self):
+        for process in self._members.values():
+            if process is not None:
+                self.kernel.CloseHandle(process)
+        self._members.clear()
         if self.handle:
             self.kernel.CloseHandle(self.handle)
             self.handle = None

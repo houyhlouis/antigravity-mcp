@@ -151,7 +151,7 @@ class ForcedStopTests(unittest.IsolatedAsyncioTestCase):
                         kernel.CloseHandle.assert_called_once_with(21)
                     await asyncio.wait_for(peer.close(timeout=0.02), 2)
                     kernel.TerminateJobObject.assert_called_once_with(21, 1)
-                    self.assertEqual([q.args[1] for q in kernel.QueryInformationJobObject.call_args_list], [9, 1])
+                    self.assertEqual([q.args[1] for q in kernel.QueryInformationJobObject.call_args_list], [9, 1, 3, 1, 1])
                     self.assertTrue(peer.cleanup_confirmed)
                     peer.on_exit.assert_called_once_with(0)
                     if inherited_pipe:
@@ -166,7 +166,12 @@ class ForcedStopTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(failure=failure):
                 async with self.windows_peer() as (peer, kernel, _, exit_root):
                     def query(handle, kind, pointer, size, returned):
+                        if kind == 3:
+                            self.assertEqual(handle, 21)
+                            return True
                         self.assertEqual((handle, kind), (21, 1))
+                        if not kernel.TerminateJobObject.called:
+                            return True
                         pointer._obj.active = int(failure == "active")
                         return failure != "query"
                     kernel.QueryInformationJobObject.side_effect = query
@@ -237,6 +242,190 @@ class WindowsJobRecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(sys, "platform", "win32"))
         self.enterContext(patch.object(windows, "api", return_value=self.native))
         self.error = self.enterContext(patch.object(windows, "last_error", return_value=0))
+
+    def test_transient_query_truncated_list_and_recycled_pid_before_termination(self):
+        job = windows.ProcessJob(self.kernel, 21)
+        self.addCleanup(job.close)
+        lists = iter([None, range(17), (42, 43), (42,)])
+        self.error.return_value = 5
+
+        def query(handle, kind, pointer, size, returned):
+            data = pointer._obj
+            if kind == 1:
+                data.total = 3
+                return True
+            self.assertEqual((handle, kind), (21, 3))
+            ids = next(lists)
+            if ids is None:
+                return False
+            data.assigned = len(ids)
+            data.count = min(data.assigned, len(data.ids))
+            data.ids[:data.count] = ids[:data.count]
+            return True
+
+        def check(process, handle, result):
+            self.assertEqual(handle, 21)
+            result._obj.value = (process == 142)
+            return True
+
+        self.kernel.QueryInformationJobObject.side_effect = query
+        self.kernel.OpenProcess.side_effect = [142, 143]
+        self.kernel.IsProcessInJob.side_effect = check
+        self.kernel.WaitForSingleObject.side_effect = [0xffffffff, 0]
+        self.assertTrue(job.kill())
+        self.kernel.TerminateJobObject.assert_called_once_with(21, 1)
+        self.assertEqual([c.args[2] for c in self.kernel.OpenProcess.call_args_list], [42, 43])
+        self.kernel.CloseHandle.assert_called_once_with(143)
+        with self.assertRaisesRegex(OSError, "verify exit"):
+            job.running()
+        self.assertFalse(job.running())
+        self.assertEqual(self.kernel.WaitForSingleObject.call_args_list, [call(142, 0), call(142, 0)])
+        job.close()
+        self.assertEqual(self.kernel.CloseHandle.call_args_list, [call(143), call(142), call(21)])
+
+    def test_new_members_need_handles_even_when_termination_reports_an_empty_job(self):
+        for arrival in ("during inspection", "during termination", "unobserved"):
+            with self.subTest(arrival=arrival):
+                kernel = Mock()
+                job = windows.ProcessJob(kernel, 21)
+                self.addCleanup(job.close)
+                joined = False
+
+                def query(handle, kind, pointer, size, returned):
+                    nonlocal joined
+                    if kind == 1:
+                        pointer._obj.total = 1 + int(joined)
+                    else:
+                        self.assertEqual(kind, 3)
+                        joined |= arrival == "during inspection"
+                        if joined and arrival != "unobserved":
+                            pointer._obj.assigned = pointer._obj.count = 1
+                            pointer._obj.ids[0] = 42
+                    return True
+
+                def check(process, handle, result):
+                    result._obj.value = True
+                    return True
+
+                kernel.QueryInformationJobObject.side_effect = query
+                kernel.OpenProcess.return_value = 142
+                kernel.IsProcessInJob.side_effect = check
+                kernel.WaitForSingleObject.return_value = 0
+                self.assertTrue(job.kill())
+                joined = True
+                if arrival == "unobserved":
+                    with self.assertRaisesRegex(OSError, "membership changed"):
+                        job.running()
+                    kernel.CloseHandle.assert_not_called()
+                    continue
+                if arrival == "during termination":
+                    self.assertTrue(job.running())
+                self.assertFalse(job.running())
+                kernel.WaitForSingleObject.assert_called_once_with(142, 0)
+                kernel.CloseHandle.assert_called_once_with(142)
+
+    def test_inaccessible_member_still_stops_the_job_but_cannot_prove_exit(self):
+        job = windows.ProcessJob(self.kernel, 21)
+        self.addCleanup(job.close)
+
+        def query(handle, kind, pointer, size, returned):
+            if kind == 3 and not self.kernel.TerminateJobObject.called:
+                pointer._obj.assigned = pointer._obj.count = 1
+                pointer._obj.ids[0] = 42
+            return True
+
+        self.kernel.QueryInformationJobObject.side_effect = query
+        self.kernel.OpenProcess.return_value = None
+        self.assertTrue(job.kill())
+        self.kernel.TerminateJobObject.assert_called_once_with(21, 1)
+        for _ in range(2):
+            with self.assertRaisesRegex(OSError, "Cannot retain"):
+                job.running()
+        self.kernel.CloseHandle.assert_not_called()
+
+    def test_failed_snapshot_retry_needs_every_original_member_or_full_lifetime_proof(self):
+        for initial, total, ids, proven in (
+            ("query", 1, (42,), True),
+            ("query", 2, (42,), False),
+            ("access", 2, (42,), True),
+            ("access", 2, (), False),
+            ("access", 2, (43,), False),
+            ("access", 3, (42,), False),
+        ):
+            with self.subTest(initial=initial, total=total, ids=ids):
+                kernel = Mock()
+                job = windows.ProcessJob(kernel, 21)
+                self.addCleanup(job.close)
+
+                def query(handle, kind, pointer, size, returned):
+                    attempts = kernel.TerminateJobObject.call_count
+                    if not attempts and initial == "query":
+                        return False
+                    listed = (42,) if not attempts else ids if attempts == 1 else ()
+                    if kind == 1:
+                        pointer._obj.total = total if attempts else 2
+                        pointer._obj.active = len(listed)
+                    else:
+                        self.assertEqual(kind, 3)
+                        pointer._obj.assigned = pointer._obj.count = len(listed)
+                        pointer._obj.ids[:len(listed)] = listed
+                    return True
+
+                def check(process, handle, result):
+                    self.assertEqual((process, handle), (141, 21))
+                    result._obj.value = True
+                    return True
+
+                kernel.QueryInformationJobObject.side_effect = query
+                kernel.TerminateJobObject.side_effect = [False, True]
+                kernel.OpenProcess.side_effect = [None] * (3 if initial == "access" else 0) + [141]
+                kernel.IsProcessInJob.side_effect = check
+                kernel.WaitForSingleObject.return_value = 0
+                root = Mock()
+                root.poll.return_value = 0
+                with patch.object(subprocess, "run") as utility:
+                    self.assertIn("root has exited", windows.terminate_popen_tree(root, job))
+                    self.assertIsNone(windows.terminate_popen_tree(root, job))
+                    utility.assert_not_called()
+                    root.kill.assert_not_called()
+                if proven:
+                    self.assertFalse(job.running())
+                else:
+                    with self.assertRaises(OSError):
+                        job.running()
+                if ids:
+                    kernel.WaitForSingleObject.assert_called_once_with(141, 0)
+                    kernel.CloseHandle.assert_called_once_with(141)
+                else:
+                    kernel.WaitForSingleObject.assert_not_called()
+
+    def test_probe_can_recover_original_member_without_repeating_a_successful_stop(self):
+        job = windows.ProcessJob(self.kernel, 21)
+        self.addCleanup(job.close)
+
+        def query(handle, kind, pointer, size, returned):
+            if kind == 1:
+                pointer._obj.total = 2
+                pointer._obj.active = int(self.kernel.WaitForSingleObject.call_count < 2)
+            else:
+                pointer._obj.assigned = pointer._obj.count = 1
+                pointer._obj.ids[0] = 42
+            return True
+
+        def check(process, handle, result):
+            result._obj.value = True
+            return True
+
+        self.kernel.QueryInformationJobObject.side_effect = query
+        self.kernel.OpenProcess.side_effect = [None, None, None, 141]
+        self.kernel.IsProcessInJob.side_effect = check
+        self.kernel.WaitForSingleObject.side_effect = [windows.WAIT_TIMEOUT, 0]
+        self.assertTrue(job.kill())
+        self.assertTrue(job.running())
+        self.kernel.CloseHandle.assert_not_called()
+        self.assertFalse(job.running())
+        self.kernel.CloseHandle.assert_called_once_with(141)
+        self.kernel.TerminateJobObject.assert_called_once_with(21, 1)
 
     def test_private_job_requires_verified_kill_on_close_and_is_reopened_read_only(self):
         def query(handle, kind, pointer, size, returned):

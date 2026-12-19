@@ -69,7 +69,13 @@ def _owned(db, digest):
 
 
 def _stamp(info):
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    # Windows receipts use creation time. On newer CPython, lstat can
+    # report creation in st_ctime_ns while fstat reports NT change time.
+    if os.name == "nt" and hasattr(info, "st_birthtime_ns"):
+        generation = info.st_birthtime_ns
+    else:
+        generation = info.st_ctime_ns
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, generation]
 
 
 def _unverified():

@@ -1,10 +1,12 @@
 """Project ordered ACP session updates into the journal and per-turn evidence."""
 import asyncio
 import json
+import sqlite3
 import time
 
 from . import lifecycle as life
 from .deferred_files import DeferredFiles
+from .errors import BridgeError
 from .history import Input, Replay, chunk_text, identifiers, remember_ids
 from .prompts import option_field
 from .security import has_redaction, json_text, preview, redact
@@ -79,7 +81,7 @@ class Journal:
         self.echo = None
         self.echo_turn = None
         self.new_message = True
-        self.retry_scheduled = False
+        self.artifact_retry = None
 
     def artifact(self, content):
         after_exit = self.task["engine"] == "headless" and self.task["process"]["alive"] and self.turn is not None
@@ -88,14 +90,25 @@ class Journal:
             self.turn.update(evidence_complete=False, evidence_pending=True)
         # Materialize ACP evidence only after the synchronous frame commits.
         # Headless runs drain this queue immediately after their terminal commit.
-        if self.task["engine"] == "acp" and not self.retry_scheduled:
-            self.retry_scheduled = True
-            asyncio.get_running_loop().call_soon(self.retry_artifacts)
+        if self.task["engine"] == "acp" and self.artifact_retry is None:
+            self.artifact_retry = asyncio.get_running_loop().call_soon(self.retry_artifacts)
         return info
 
     def retry_artifacts(self):
-        self.retry_scheduled = False
+        self.artifact_retry = None
         self.files.retry(task_id=self.task["task_id"])
+
+    def flush_artifacts(self):
+        if self.artifact_retry is None or self.store.db.in_transaction:
+            return
+        try:
+            self.files.retry(task_id=self.task["task_id"])
+        except (sqlite3.DatabaseError, BridgeError):
+            # The terminal commit is durable. Leave the scheduled retry in
+            # place if the queue could not be read or acknowledged.
+            return
+        self.artifact_retry.cancel()
+        self.artifact_retry = None
 
     def origin(self):
         if self.history_mode:

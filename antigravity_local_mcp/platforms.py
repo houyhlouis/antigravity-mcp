@@ -1,5 +1,6 @@
 """Small cross-platform process, locking and stdio primitives."""
 import asyncio
+import errno
 import os
 import signal
 import stat
@@ -175,10 +176,20 @@ def kill_owned_group(pid, *, root_exited=False):
 def wait_empty(running, *args, timeout=5):
     """Wait off the broker loop for positive group/job accounting after termination."""
     deadline = time.monotonic() + timeout
-    while running(*args):
+    while True:
+        failure = None
+        try:
+            if not running(*args):
+                return
+        except PermissionError as exc:
+            # XNU's killpg1 skips zombies and can report EPERM while the last
+            # member is being reaped. Only ESRCH proves the Darwin group is gone.
+            if sys.platform != "darwin" or running is not group_running or exc.errno != errno.EPERM:
+                raise
+            failure = exc
         left = deadline - time.monotonic()
         if left <= 0:
-            raise TimeoutError("Owned processes are still running after termination")
+            raise failure or TimeoutError("Owned processes are still running after termination")
         time.sleep(min(0.02, left))
 
 

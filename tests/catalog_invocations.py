@@ -9,6 +9,7 @@ identifies 1.5.13. No other CLI, real account or human grant is used.
 import argparse
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -173,7 +174,10 @@ def replay(choices):
     env.update(FAKE_AGY_VERSION=CLI_VERSION, PYTHONDONTWRITEBYTECODE="1")
     receipts = []
     seen = set()
-    with patch.dict(os.environ, env, clear=True):
+    # On Windows the fixture root's privacy check needs Path.home() before
+    # Harness installs the individual choice's home. Never use the caller's.
+    with tempfile.TemporaryDirectory(dir=env.get("AGY_MCP_TEST_TMP")) as home, \
+         patch.dict(os.environ, env, clear=True, HOME=home, USERPROFILE=home):
         for row in choices:
             if set(row) != {"id", "name", "arguments"} or row["id"] not in trial.CASES or row["id"] in seen:
                 raise ValueError("Expected unique trial choices with id, name and arguments")

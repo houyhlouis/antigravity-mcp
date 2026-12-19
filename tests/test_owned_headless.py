@@ -7,9 +7,9 @@ import threading
 import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from antigravity_local_mcp import headless, platforms
+from antigravity_local_mcp import headless, platforms, windows
 from antigravity_local_mcp.errors import BridgeError
 from tests.test_owned_processes import _HOLD, retained_liveness
 
@@ -44,6 +44,7 @@ class OwnedHeadlessTests(unittest.TestCase):
             run = headless.HeadlessRun([sys.executable, str(program)], cwd=root, env=None, prompt_text="once",
                                        on_event=lambda item: result.set() if item["kind"] == "result" else None,
                                        defer_prompt=True)
+            alive = None
             run.start()
             try:
                 if sys.platform == "win32":
@@ -57,11 +58,17 @@ class OwnedHeadlessTests(unittest.TestCase):
                 self.assertEqual((root / "received").read_text().splitlines(), ["once"])
             finally:
                 platforms.unlock_file(guard.fileno())
-                if run.exit_code is None:
-                    run.terminate()
-                run.wait(8)
-                if not run.cleanup_confirmed:
-                    run.retry_cleanup()
+                try:
+                    if run.exit_code is None:
+                        run.terminate()
+                    run.wait(8)
+                    if not run.cleanup_confirmed:
+                        run.retry_cleanup()
+                finally:
+                    # Even a failing assertion must let the fixture close its
+                    # guard before TemporaryDirectory tries to remove it.
+                    if alive is not None:
+                        platforms.wait_empty(alive)
 
     def test_clean_exit_reaps_helpers_before_returning_the_native_result(self):
         for inherited in (False, True):
@@ -107,6 +114,58 @@ class OwnedHeadlessTests(unittest.TestCase):
                 kill.assert_not_called()
             self.assertTrue(run.cleanup_confirmed)
             self.assertFalse(alive())
+
+    def test_zero_job_accounting_does_not_release_an_unsignalled_helper(self):
+        root = Mock(pid=341, _handle=17, stdin=io.BytesIO(), stderr=io.BytesIO(),
+                    stdout=io.BytesIO(b'{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\n'))
+        root.poll.return_value = root.wait.return_value = 0
+        kernel = Mock()
+        kernel.OpenProcess.return_value = 43
+        kernel.WaitForSingleObject.side_effect = [windows.WAIT_TIMEOUT, 0]
+
+        def query(handle, kind, pointer, size, returned):
+            self.assertEqual(handle, 21)
+            if kind == 3:
+                kernel.TerminateJobObject.assert_not_called()
+                pointer._obj.assigned = pointer._obj.count = 1
+                pointer._obj.ids[0] = 342
+            else:
+                self.assertEqual(kind, 1)
+                pointer._obj.active = int(not kernel.TerminateJobObject.called)
+                pointer._obj.total = 2
+            return True
+
+        def member(process, job, result):
+            self.assertEqual((process, job), (43, 21))
+            result._obj.value = True
+            return True
+
+        kernel.QueryInformationJobObject.side_effect = query
+        kernel.IsProcessInJob.side_effect = member
+        job = windows.ProcessJob(kernel, 21)
+        run = headless.HeadlessRun(["fixture"], cwd=".", env={}, prompt_text="once", on_event=Mock(),
+                                   popen=Mock(return_value=root))
+        with patch.object(sys, "platform", "win32"), patch.object(subprocess, "run") as utility, \
+             patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True), \
+             patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+             patch.object(windows.ProcessJob, "assign", return_value=job):
+            run.start()
+            with patch.object(headless, "wait_empty", lambda probe, timeout: platforms.wait_empty(probe, timeout=0)):
+                report = run.wait(5)
+            self.assertEqual(report["outcome"]["status"], "completed")
+            self.assertFalse(run.cleanup_confirmed)
+            self.assertTrue(run.cleanup_error.uncertain)
+            kernel.CloseHandle.assert_not_called()
+            run.retry_cleanup()
+            self.assertTrue(run.cleanup_confirmed)
+            self.assertIs(report, run.wait())
+            kernel.OpenProcess.assert_called_once_with(windows.SYNCHRONIZE | windows.PROCESS_QUERY_LIMITED_INFORMATION,
+                                                       False, 342)
+            kernel.TerminateJobObject.assert_called_once_with(21, 1)
+            self.assertEqual(kernel.WaitForSingleObject.call_args_list, [call(43, 0), call(43, 0)])
+            self.assertEqual(kernel.CloseHandle.call_args_list, [call(43), call(21)])
+            utility.assert_not_called()
+            root.kill.assert_not_called()
 
     def test_cancel_before_prompt_release_unblocks_writer_without_sending(self):
         with tempfile.TemporaryDirectory() as folder:

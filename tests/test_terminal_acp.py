@@ -6,7 +6,7 @@ from contextlib import AsyncExitStack
 from dataclasses import replace
 from unittest.mock import patch
 
-from antigravity_local_mcp import acp, engine_acp
+from antigravity_local_mcp import acp, engine_acp, lifecycle
 from antigravity_local_mcp.errors import BridgeError
 from antigravity_local_mcp.platforms import process_running
 from antigravity_local_mcp.service import Service
@@ -135,6 +135,68 @@ class TerminalACP(LifecycleHarness):
         self.assertEqual(page["content"], "a" * 4500)
         self.assertEqual(await self.completions(tid), ["turn-1", "turn-2"])
         self.assertEqual(self.trace(), [*NEW, ("session/prompt", "#fake:command"), ("session/prompt", "again"), "session/close"])
+
+    def buffered_command(self):
+        task = lifecycle.new_task(self.store.project(self.work), {}, [])
+        tid = task["task_id"]
+        task["session_id"] = tid
+        session = engine_acp.Session(task, self.service)
+        session.outstanding = 1
+        session.journal.turn = lifecycle.start_turn(task, "command")
+        session.journal.save()
+        text = tid * 128
+        update = {"sessionUpdate": "tool_call", "toolCallId": "id", "kind": "execute",
+                  "status": "completed", "rawOutput": {"output": text, "exit_code": 0}}
+        session.message({"method": "session/update", "params": {"sessionId": tid, "update": update}})
+        return session, tid, text
+
+    async def test_buffered_command_and_terminal_frames_publish_evidence_after_commit(self):
+        # The ACP reader can consume both frames before a scheduled write runs.
+        # A caller already waiting to poll can observe completion in that same tick.
+        self.service.monitor.cancel()  # Drive periodic maintenance explicitly.
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                session, tid, text = self.buffered_command()
+                artifact = self.store.artifact
+
+                def write(*args):
+                    self.assertFalse(self.store.db.in_transaction)
+                    saved = self.store.turn(tid, "turn-1")
+                    self.assertEqual((saved["status"], saved["evidence_pending"]), ("completed", True))
+                    if blocked:
+                        raise PermissionError("sharing violation")
+                    return artifact(*args)
+
+                with patch.object(self.store, "artifact", side_effect=write) as writes:
+                    session.prompt_done({"stopReason": "end_turn"}, None, "turn-1")
+                    result = await self.call("get", task_id=tid, view="result")
+                    self.assertEqual((result["status"], result["evidence_complete"]), ("completed", not blocked))
+                    self.assertEqual(bool(result.get("evidence_pending")), blocked)
+                    writes.assert_called_once_with(tid, text)
+                    await asyncio.sleep(0)
+                    writes.assert_called_once_with(tid, text)
+                if blocked:
+                    self.service.files.retry(task_id=tid)
+                    self.assertTrue(self.store.turn(tid, "turn-1")["evidence_complete"])
+                digest = result["commands"][0]["artifact_id"]
+                page = await self.call("get", task_id=tid, view="artifact", artifact_id=digest)
+                self.assertEqual(page["content"], text)
+                self.assertEqual(await self.completions(tid), ["turn-1"])
+
+    async def test_buffered_command_ack_failure_leaves_the_scheduled_retry(self):
+        self.service.monitor.cancel()
+        session, tid, text = self.buffered_command()
+        self.store.db.execute("""CREATE TEMP TRIGGER hold_ack BEFORE DELETE ON pending_io
+            WHEN OLD.kind GLOB 'artifact:*' BEGIN SELECT RAISE(ABORT, 'ack unavailable'); END""")
+        session.prompt_done({"stopReason": "end_turn"}, None, "turn-1")
+        result = self.store.turn(tid, "turn-1")
+        self.assertEqual((result["status"], result["evidence_complete"]), ("completed", False))
+        self.assertTrue(result["evidence_pending"])
+        self.assertEqual(self.store.artifact_path(tid, result["commands"][0]["artifact_id"]).read_bytes(), text.encode())
+        self.store.db.execute("DROP TRIGGER hold_ack")
+        await asyncio.sleep(0)
+        self.assertTrue(self.store.turn(tid, "turn-1")["evidence_complete"])
+        self.assertEqual(await self.completions(tid), ["turn-1"])
 
     async def check_close(self, outcome):
         async with self.task_with_helper() as (tid, alive):
