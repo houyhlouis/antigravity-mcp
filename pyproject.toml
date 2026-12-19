@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-local-mcp"
-version = "0.1.2"
+version = "0.2.0"
 description = "Local MCP server that lets another agent delegate work to Antigravity CLI agents"
 readme = "README.md"
 license = "MIT"
@@ -31,5 +31,56 @@ Issues = "https://github.com/houyhlouis/antigravity-mcp/issues"
 [project.scripts]
 antigravity-local-mcp = "antigravity_local_mcp.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["antigravity_local_mcp*"]
+[tool.setuptools]
+# Keep direct wheel builds limited to the same modules as MANIFEST.in.
+# Setuptools adds the package's __init__.py for dotted module names.
+packages = []
+include-package-data = false
+py-modules = [
+  "antigravity_local_mcp.__main__",
+  "antigravity_local_mcp.acp",
+  "antigravity_local_mcp.acp_settings",
+  "antigravity_local_mcp.agy_cli",
+  "antigravity_local_mcp.artifact_pages",
+  "antigravity_local_mcp.authority",
+  "antigravity_local_mcp.broker",
+  "antigravity_local_mcp.catalog_guidance",
+  "antigravity_local_mcp.checkout_cleanup",
+  "antigravity_local_mcp.cli",
+  "antigravity_local_mcp.config",
+  "antigravity_local_mcp.contract",
+  "antigravity_local_mcp.deferred_files",
+  "antigravity_local_mcp.diagnostics",
+  "antigravity_local_mcp.dispatch",
+  "antigravity_local_mcp.engine_acp",
+  "antigravity_local_mcp.engine_headless",
+  "antigravity_local_mcp.errors",
+  "antigravity_local_mcp.event_views",
+  "antigravity_local_mcp.events",
+  "antigravity_local_mcp.headless",
+  "antigravity_local_mcp.history",
+  "antigravity_local_mcp.invocation",
+  "antigravity_local_mcp.ipc",
+  "antigravity_local_mcp.lifecycle",
+  "antigravity_local_mcp.mcp",
+  "antigravity_local_mcp.mcp_frames",
+  "antigravity_local_mcp.native_queries",
+  "antigravity_local_mcp.observed_diff",
+  "antigravity_local_mcp.path_identity",
+  "antigravity_local_mcp.platforms",
+  "antigravity_local_mcp.process_identity",
+  "antigravity_local_mcp.prompts",
+  "antigravity_local_mcp.retention",
+  "antigravity_local_mcp.review_forms",
+  "antigravity_local_mcp.schema",
+  "antigravity_local_mcp.security",
+  "antigravity_local_mcp.service",
+  "antigravity_local_mcp.store",
+  "antigravity_local_mcp.tool_inputs",
+  "antigravity_local_mcp.tool_outputs",
+  "antigravity_local_mcp.tools",
+  "antigravity_local_mcp.windows",
+  "antigravity_local_mcp.windows_jobs",
+  "antigravity_local_mcp.workspace_ops",
+  "antigravity_local_mcp.worktrees",
+]

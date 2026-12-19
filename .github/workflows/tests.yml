@@ -14,24 +14,78 @@ jobs:
         python: ['3.11', '3.14']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # Each matrix job sets just its own output. GitHub merges the nonempty values.
+    outputs:
+      ubuntu_311: ${{ steps.receipt.outputs.ubuntu_311 }}
+      ubuntu_314: ${{ steps.receipt.outputs.ubuntu_314 }}
+      windows_311: ${{ steps.receipt.outputs.windows_311 }}
+      windows_314: ${{ steps.receipt.outputs.windows_314 }}
+      macos_311: ${{ steps.receipt.outputs.macos_311 }}
+      macos_314: ${{ steps.receipt.outputs.macos_314 }}
     steps:
       - uses: actions/checkout@v7
+        id: checkout
         with:
+          # The upgrade fixture archives the pinned v0.1.2 commit from local history.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v7
+        id: runtime
         with:
           python-version: ${{ matrix.python }}
       - name: Compile sources
+        id: compile
         run: python -m compileall -q antigravity_local_mcp tests scripts server.py
       - name: Run offline tests
+        id: tests
         run: python scripts/run_tests.py
       - name: Install the official MCP client
+        id: client
         run: python -m pip install mcp==1.26.0
       - name: Check SDK interoperability
+        id: sdk
         run: python scripts/sdk_check.py
       - name: Install the offline build backend
+        id: backend
         run: python -m pip install "setuptools>=77.0.3" wheel
       - name: Install the build frontend
+        id: frontend
         run: python -m pip install build
       - name: Check release archives and installed command
+        id: archives
         run: python scripts/release_check.py --require-build --require-install
+      - name: Exercise server.py from the source ZIP of this commit
+        id: source_zip
+        shell: bash
+        run: |
+          git --no-replace-objects -c core.autocrlf=false -c core.eol=lf archive --format=zip --prefix=antigravity-mcp/ --output="$RUNNER_TEMP/source.zip" HEAD
+          python scripts/release_smoke.py --source-zip "$RUNNER_TEMP/source.zip"
+      - name: Upgrade a disposable v0.1.2 installation
+        id: upgrade
+        run: python scripts/upgrade_check.py
+      - name: Record this runner's release checks
+        id: receipt
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        env:
+          RELEASE_STEPS: ${{ toJSON(steps) }}
+          RELEASE_MATRIX: ${{ toJSON(matrix) }}
+        run: python scripts/release_gate.py record
+
+  release-ready:
+    needs: offline
+    # Check failed and skipped dependencies too. Cancelling the run leaves no readiness receipt.
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Verify the tagged commit and all six jobs without publishing
+        env:
+          RELEASE_NEEDS: ${{ toJSON(needs) }}
+        run: python scripts/release_gate.py verify
