@@ -205,7 +205,8 @@ class Fake:
                     "sessionCapabilities": self.session_caps, "session_capabilities": self.session_caps,
                     "loadSession": "load" in self.session_caps, "load_session": "load" in self.session_caps}
             self.reply(rid, {"protocolVersion": int(os.getenv("FAKE_AGY_PROTOCOL", "1")), "agentCapabilities": caps,
-                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.13"}, "authMethods": [{"id": "oauth-personal", "name": "Google"}]})
+                "agentInfo": {"name": "Antigravity ACP Server", "version": os.getenv("FAKE_AGY_ACP_VERSION", "1.5.13")},
+                "authMethods": [{"id": "oauth-personal", "name": "Google"}]})
         elif os.getenv("FAKE_AGY_AUTH") == "missing":
             self.error(rid, -32000, "Authentication required")
         elif method in ("session/new", "session/resume", "session/load"):

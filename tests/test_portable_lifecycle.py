@@ -183,6 +183,7 @@ class RecoveryIdentityTests(Harness):
 
 
 class FileMaintenanceTests(Harness):
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_locked_schema_and_failed_log_do_not_roll_back_terminal_state(self):
         t=await self.start("#fake:slow=0.3 #fake:deny", engine="headless", output_schema={"type": "object"})
         tid=t["task_id"]

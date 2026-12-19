@@ -154,7 +154,7 @@ def _retain_cancelled(operation):
 
 
 class NativeOperation:
-    def __init__(self, pipe, kind, data=None, size=65536):
+    def __init__(self, pipe, kind, data=None, size=65536, *, before_write=None):
         self.pipe, self.done, self.abandoned = pipe, False, False
         self.release = IO_BUDGET.acquire()
         self.overlapped, self.buffer, self.result = Overlapped(), None, None
@@ -166,6 +166,8 @@ class NativeOperation:
             else:
                 self.buffer = ctypes.create_string_buffer(data, len(data)) if kind == "write" else ctypes.create_string_buffer(size)
                 call = api().kernel.WriteFile if kind == "write" else api().kernel.ReadFile
+                if before_write is not None:
+                    before_write()
                 ok = call(pipe.raw, self.buffer, len(self.buffer), None, ctypes.byref(self.overlapped))
             error = 0 if ok else last_error()
             if kind == "connect" and (ok or error == ERROR_PIPE_CONNECTED):
@@ -587,12 +589,22 @@ def read_line(handle, maximum, timeout, cancelled=None):
             return line
 
 
-def write_line(handle, payload, timeout=WRITE_TIMEOUT, cancelled=None, *, phase="write"):
+def write_line(handle, payload, timeout=WRITE_TIMEOUT, cancelled=None, *, phase="write", writing=None):
     data, sent, deadline = payload + b"\n", 0, time.monotonic() + timeout
+
+    def begin():
+        # Admission and event allocation can consume the remaining budget.
+        io_remaining(deadline, cancelled, phase)
+        if writing is not None:
+            writing.set()
+            # A client reporting a pre-write timeout may already have left the worker.
+            if cancelled is not None and cancelled.is_set():
+                raise ConnectionAbortedError("Local named-pipe operation cancelled")
+
     while sent < len(data):
         remaining = io_remaining(deadline, cancelled, phase)
         part = data[sent:sent + 65536]
-        count = wait_io(NativeOperation(handle, "write", data=part), remaining,
+        count = wait_io(NativeOperation(handle, "write", data=part, before_write=begin), remaining,
                         cancelled, phase=phase)
         if not count:
             raise BrokenPipeError("Pipe write made no progress")
@@ -629,14 +641,17 @@ def _finish_exchange(future, result=None, error=None):
         future.set_result([result, error])
 
 
-def _exchange_worker(address, payload, maximum, timeout, loop, cancelled, finished, release, future):
+def _exchange_worker(address, payload, maximum, timeout, loop, cancelled, finished, release, future, writing):
     handle = None
     deadline = time.monotonic() + timeout
     try:
         handle = OwnedPipe(connect_pipe(address, min(2, timeout), cancelled))
-        write_line(handle, payload, min(WRITE_TIMEOUT, max(0, deadline - time.monotonic())), cancelled)
+        write_line(handle, payload, min(WRITE_TIMEOUT, max(0, deadline - time.monotonic())), cancelled, writing=writing)
         result = read_line(handle, maximum, max(0, deadline - time.monotonic()), cancelled)
-        write_line(handle, b"ACK", min(ACK_TIMEOUT, max(0, deadline - time.monotonic())), cancelled, phase="ACK")
+        try:
+            write_line(handle, b"ACK", min(ACK_TIMEOUT, max(0, deadline - time.monotonic())), cancelled, phase="ACK")
+        except (OSError, EOFError):
+            pass  # The complete broker response is authoritative even if the peer has gone.
         if not loop.is_closed():
             loop.call_soon_threadsafe(_finish_exchange, future, result)
     except BaseException as exc:
@@ -650,14 +665,14 @@ def _exchange_worker(address, payload, maximum, timeout, loop, cancelled, finish
         finished.set()
 
 
-async def exchange(address, payload, maximum, timeout):
+async def exchange(address, payload, maximum, timeout, *, writing=None):
     release = CLIENT_BUDGET.acquire()
     loop, cancelled, finished = asyncio.get_running_loop(), threading.Event(), threading.Event()
     future = loop.create_future()
 
     try:
         threading.Thread(target=_exchange_worker,
-            args=(address, payload, maximum, timeout, loop, cancelled, finished, release, future),
+            args=(address, payload, maximum, timeout, loop, cancelled, finished, release, future, writing),
             daemon=True, name="mcp-pipe-client").start()
     except BaseException:
         release()

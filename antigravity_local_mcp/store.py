@@ -318,8 +318,11 @@ class Store:
                 raise BridgeError("operation_conflict", "The operation key belongs to a different call", ids={"operation_id": key})
             if row["status"] == "uncertain":
                 detail = json.loads(row["result"]) if row["result"] else {}
+                settings = detail.get("settings_receipt")
                 raise BridgeError("operation_uncertain", "Inspect the task before issuing another operation",
-                                  uncertain=True, ids={"operation_id": key, **detail.get("ids", {})})
+                                  uncertain=True, ids={"operation_id": key, **detail.get("ids", {})},
+                                  **({"settings_receipt": settings, "next_steps": detail.get("next_steps", [])}
+                                     if settings else {}))
             value = json.loads(row["result"])
             if row["status"] != "done":
                 raise BridgeError.from_dict(value)

@@ -4,6 +4,7 @@ import time
 import uuid
 
 from .errors import BridgeError
+from .history import provenance
 from .security import preview
 
 LOST = {"needs_resume", "uncertain"}
@@ -81,13 +82,20 @@ def next_turn_id(t):
     return f"turn-{number}"
 
 
-def start_turn(t, prompt):
+def start_turn(t, prompt, content=None):
     t.update(status="running", activity="turn", turn_status="running", turn_id=next_turn_id(t),
              stop_reason=None, error=None, summary="")
     return dict(turn_id=t["turn_id"], prompt_preview=preview(prompt, 500), started_at=time.time(),
+                _input=provenance(t["session_id"], prompt if content is None else content),
                 ended_at=None, stop_reason=None, usage={}, final_message="", files=[], commands=[], steers=[],
                 background_segments=[], denied_actions=[], tool_errors=[], structured_output=None,
                 evidence_complete=False, evidence_lost=False, status="running")
+
+
+def bind_session(turn, session_id):
+    # A first print-mode turn receives its conversation ID only after launch.
+    if turn and "_input" in turn and turn["_input"]["session_id"] is None:
+        turn["_input"]["session_id"] = session_id
 
 
 def native_reason(value):
@@ -178,15 +186,25 @@ def lost(t, turn=None, uncertain=False):
 
 
 def restored(t, turn, replayed):
-    if turn and turn["status"] == "unknown" and replayed:
-        # Assistant history chunks carry text but no terminal stop reason.
-        turn["final_message"] = replayed
-        t["summary"] = preview(replayed, 16384)
+    report = {}
+    if replayed is not None:
+        status = "preserved"
+        if turn and turn["status"] == "unknown":
+            status = "unattributed"
+            if replayed.text:
+                # History can supply text, never authoritative timing, completion or a stop reason.
+                turn["final_message"] = replayed.text
+                t["summary"] = preview(replayed.text, 16384)
+                status = "restored"
+        report["history"] = {"source": "session/load", "status": status, "turn_id": t["turn_id"],
+                             "reason": replayed.reason, "native_ordinal": replayed.native_ordinal,
+                             "completeness": "unverified"}
     t.pop("before_loss", None)
     previous = t["background"]
     t["background"] = {**background(), "subagents_possibly_running": previous["subagents_possibly_running"],
                        "hint": previous["hint"]}
     ready(t)
+    return report
 
 
 def failed(t, error):

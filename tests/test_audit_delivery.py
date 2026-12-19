@@ -12,7 +12,7 @@ from tests.helpers import FAKE, Harness
 
 class AuditDelivery(Harness):
     # Promote each finding here when its fix lands. Both suites use the same probes.
-    repaired = frozenset()
+    repaired = frozenset({"AG-04", "AG-05", "AG-06"})
 
     async def completed(self, tid):
         async with asyncio.timeout(10), self.service.condition:

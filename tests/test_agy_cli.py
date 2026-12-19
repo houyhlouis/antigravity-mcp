@@ -163,6 +163,21 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "not_signed_in")
         self.assertEqual([c["argv"][1] for c in self.calls()], ["/model", "/usage"])
 
+    def test_unavailable_account_commands_do_not_imply_signed_out_or_exhausted_quota(self):
+        # Synthetic failures in the documented slash envelope. An account
+        # without /usage or /credits can still be valid.
+        def unavailable(argv, **kwargs):
+            payload = {"status": "ERROR", "error": {"message": "Command unavailable for this account"}}
+            return subprocess.CompletedProcess(argv, 1, json.dumps(payload), "")
+
+        run = Mock(side_effect=unavailable)
+        client = self.client_with(run)
+        self.assertIsNone(client.sign_in_state()["signed_in"])
+        with self.assertRaises(BridgeError) as caught:
+            client.usage()
+        self.assertEqual(caught.exception.code, "native_rejected")
+        self.assertEqual([call.args[0][-3] for call in run.call_args_list], ["/model", "/usage"])
+
     def test_runner_stdin_timeout_and_failures(self):
         run = Mock(side_effect=subprocess.TimeoutExpired("agy", 60))
         client = self.client_with(run)

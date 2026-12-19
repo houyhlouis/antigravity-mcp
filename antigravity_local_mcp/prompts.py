@@ -115,22 +115,58 @@ def check_capabilities(capabilities, args):
             raise BridgeError("optional_capability_unavailable", f"Antigravity did not advertise {feature} prompts")
 
 
-def option_values(task, option_id):
-    return {item["value"] for option in task.get("config_options", []) if option.get("id") == option_id
-            for group in option.get("options", []) for item in group.get("options", [group]) if "value" in item}
+CONFIG_FIELDS = {"mode": "mode", "model": "model", "thought_level": "effort"}
+
+
+def option_field(option):
+    """Use a select's actual ID on the wire, including categorized ACP options."""
+    if not option.get("id") or option.get("type", "select") != "select":
+        return None
+    category = option.get("category")
+    return CONFIG_FIELDS.get(option["id"]) or (CONFIG_FIELDS.get(category) if isinstance(category, str) else None)
+
+
+def option_values(option):
+    return {item["value"] for group in option.get("options", []) for item in group.get("options", [group])
+            if isinstance(item.get("value"), str)}
+
+
+def current_setting(task, field, value):
+    return task[field] == value or (field == "model" and any(
+        option_field(o) == field and o.get("currentValue") == value for o in task["config_options"]))
 
 
 def known_models(task):
-    return {m["modelId"] for m in task.get("available_models", [])} | option_values(task, "model")
+    return {m["modelId"] for m in task.get("available_models", [])} | {
+        value for o in task.get("config_options", []) if option_field(o) == "model" for value in option_values(o)}
+
+
+def setting_request(task, field, value, *, changing_model=False):
+    """Resolve only methods and values offered by this session."""
+    params = {"sessionId": task["session_id"]}
+    available = set()
+    if field in ("mode", "model"):
+        key = "id" if field == "mode" else "modelId"
+        available = {m[key] for m in task["available_" + field + "s"]}
+        if value in available:
+            return "session/set_" + field, {**params, field + "Id": value}
+    for option in task["config_options"]:
+        if option_field(option) == field:
+            values = option_values(option)
+            available.update(values)
+            if value in values:
+                return "session/set_config_option", {**params, "configId": option["id"], "value": value}
+    if field == "effort" and changing_model and available:
+        # A model change can replace the effort choices. Resolve the value
+        # against the new offer before sending any effort request.
+        return None
+    hints = {"available_" + field + "s": sorted(available)}
+    raise BridgeError("invalid_arguments", f"The requested {field} is unavailable in this session", **hints)
 
 
 def check_stored_settings(task, args):
-    modes = {m["id"] for m in task["available_modes"]}
-    if "mode" in args and modes and args["mode"] not in modes:
-        raise BridgeError("invalid_arguments", "Mode is unavailable in this session", available_modes=sorted(modes))
-    models = known_models(task)
-    if "model" in args and models and args["model"] not in models:
-        raise BridgeError("invalid_arguments", "Choose a model offered by this session", available_models=sorted(models))
-    levels = option_values(task, "thought_level")
-    if "effort" in args and args.get("model", task["model"]) == task["model"] and levels and args["effort"] not in levels:
-        raise BridgeError("invalid_arguments", "Thinking level is unavailable for this model", available_efforts=sorted(levels))
+    if task["engine"] == "acp":
+        changing = "model" in args and not current_setting(task, "model", args["model"])
+        for field in CONFIG_FIELDS.values():
+            if field in args:
+                setting_request(task, field, args[field], changing_model=changing)

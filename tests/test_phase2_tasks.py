@@ -30,6 +30,7 @@ class PhaseTwoTaskTests(Harness):
         self.assertEqual(page["content"], exact)
         self.assertEqual(page["sha256"], hashlib.sha256(exact.encode()).hexdigest())
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_headless_structured_followup_usage_and_operation_replay(self):
         original = "Contact maintainer@corp.dev; password = test-secret"
         schema = {"type": "object", "properties": {"contact": {"const": original}, "api_key": {"const": "AIza"+"A"*35}}}
@@ -69,6 +70,7 @@ class PhaseTwoTaskTests(Harness):
         self.assertNotIn("--json-schema", latest)
         self.assertEqual(len((await self.call("history", task_id=tid))["turns"]), 2)
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_headless_interrupt_claims_steer_and_next_turn(self):
         t = await self.start("#fake:slow=30", engine="headless")
         tid = t["task_id"]
@@ -119,6 +121,7 @@ class PhaseTwoTaskTests(Harness):
         self.assertNotIn("--dangerously-skip-permissions", str(ev)+str(result))
         self.assertEqual((await self.call("requests", task_id=t["task_id"]))["requests"], [])
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_denied_headless_schema_request_completes_with_one_persisted_warning(self):
         t = await self.start("#fake:denied", engine="headless", output_schema={"type": "object"})
         tid = t["task_id"]
@@ -149,6 +152,7 @@ class PhaseTwoTaskTests(Harness):
             self.assertFalse(latest.get("warnings"))
         self.assertEqual((await self.call("get", task_id=tid, turn_id="turn-1", view="result"))["warnings"], [warning])
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_headless_broker_recovery_checks_pid_and_preserves_engine(self):
         active = await self.start("#fake:slow=30", engine="headless")
         tid = active["task_id"]
@@ -173,6 +177,7 @@ class PhaseTwoTaskTests(Harness):
                 await asyncio.sleep(.02)
         self.assertEqual(new.task(tid)["session_id"], active["session_id"])
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_headless_crash_is_resumable_after_confirming_exit(self):
         t = await self.start("#fake:crash", engine="headless")
         tid = t["task_id"]
@@ -282,7 +287,7 @@ class PhaseTwoTaskTests(Harness):
         (self.work/"note").write_text("hello", encoding="utf-8")
         with patch.dict(os.environ, {"FAKE_AGY_PROMPT_CAPS": "none"}), self.assert_code("optional_capability_unavailable"):
             await self.start(context_files=["note"])
-        self.assertEqual([m["method"] for m in self.native()], ["initialize"])
+        self.assertEqual([m.get("method", m.get("argv")) for m in self.native()], [["--version"], "initialize"])
         self.assertFalse(list(self.history.iterdir()))
 
     async def test_background_interrupt_explains_close(self):

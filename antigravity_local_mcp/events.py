@@ -1,9 +1,12 @@
 """Project ordered ACP session updates into the journal and per-turn evidence."""
 import asyncio
+import json
 import time
 
 from . import lifecycle as life
 from .deferred_files import DeferredFiles
+from .history import Input, Replay, chunk_text, identifiers, remember_ids
+from .prompts import option_field
 from .security import has_redaction, json_text, preview, redact
 from .store import transactional
 
@@ -33,7 +36,7 @@ def options(task, values):
         if "options" in opt:
             opt = {**opt, "options": _options(opt["options"], groups=True)}
         task["config_options"].append(opt)
-        field = {"mode": "mode", "thought_level": "effort", "model": "model"}.get(opt.get("id"))
+        field = option_field(opt)
         if field and isinstance(opt.get("currentValue"), str):
             # An availableModels ID may name a specific effort of the selected model.
             if field == "model" and str(task.get("model") or "").startswith(str(opt["currentValue"]) + "-"):
@@ -67,12 +70,14 @@ class Journal:
         self.buffer, self.kind, self.timer = "", None, None
         self.buffer_redacted = False
         self.calls = {}
-        self.history_mode = False
+        self._history_mode = False
         self.importing = False
-        self.history_kind = None
-        self.replay_text = ""
-        self.replay_match = False
-        self.replay_user = ""
+        self.replay = Replay()
+        self.user_parts = []
+        self.user_size = 0
+        self.omit_user = False
+        self.echo = None
+        self.echo_turn = None
         self.new_message = True
         self.retry_scheduled = False
 
@@ -181,38 +186,101 @@ class Journal:
             if text or len(self.buffer.encode()) == 16384:
                 self.flush()
 
+    @property
+    def history_mode(self):
+        return self._history_mode
+
+    @history_mode.setter
+    def history_mode(self, active):
+        if self._history_mode and not active:
+            self.flush_user()
+            if self.importing:
+                self.replay = Replay()
+        self._history_mode = active
+
+    def flush_user(self):
+        """Redact across chunk boundaries before writing user text to the journal."""
+        if not self.user_parts:
+            return
+        raw = "".join(self.user_parts)
+        # Print mode inlines private context files after this separator.
+        prompt = raw.partition("\n--- Begin context file ")[0]
+        safe = "" if self.omit_user else preview(prompt, 16384)
+        changed = self.omit_user or safe != raw
+        if self.importing and self.turn:
+            self.turn["prompt_preview"] = preview(safe, 500)
+            self.save()
+        for index, part in enumerate(self.user_parts):
+            text = (safe if index == 0 else "") if changed else part
+            data = {"session_update": "user_message_chunk", "text": text}
+            if changed or not part:
+                data["redacted"] = True
+            self.emit("history", data, "history")
+        self.user_parts = []
+        self.user_size = 0
+
     def history(self, u):
         kind = u.get("sessionUpdate")
-        content = u.get("content", {})
-        text = content.get("text", "") if isinstance(content, dict) else ""
+        text = chunk_text(u)
+        target = self.turn.get("_input") if self.turn and not self.importing else None
+        new_user = self.replay.update(u, target)
+        if new_user:
+            self.flush_user()
+            self.omit_user = False
+        elif kind != "user_message_chunk":
+            # A metadata frame within an input must retain its position. Omit
+            # both fragments if we cannot safely redact them together.
+            self.omit_user |= self.replay.reading_input
+            self.flush_user()
         if self.importing:
             if kind == "user_message_chunk":
-                if self.history_kind != kind:
-                    self.turn = life.start_turn(self.task, text)
+                if new_user:
+                    self.turn = life.start_turn(self.task, "")
                     life.imported_turn(self.task, self.turn)
-                else:
-                    self.turn["prompt_preview"] = preview(self.turn["prompt_preview"] + text, 500)
+                user = self.replay.current
+                self.turn["_input"].update(digest=user.digest(), ids=user.ids)
             elif self.turn and kind == "agent_message_chunk":
                 self.turn["final_message"] += text
                 self.task["summary"] = preview(self.turn["final_message"], 16384)
             elif self.turn and kind in ("tool_call", "tool_call_update"):
                 self.tool(u, history=True)
-            self.history_kind = kind
+            if self.turn and self.replay.current and self.replay.current.conflict:
+                self.turn["_input"]["conflict"] = True
+                self.turn["final_message"] = self.task["summary"] = ""
             self.save()
         if kind == "user_message_chunk":
-            if self.replay_text:
-                self.replay_user = ""
-            self.replay_user += text
-            self.replay_match = bool(self.turn and preview(self.replay_user, 500) == self.turn["prompt_preview"])
-            self.replay_text = ""
-        elif kind == "agent_message_chunk" and self.replay_match:
-            self.replay_text += text
+            self.user_size += len(text.encode()) + 1
+            self.omit_user |= self.user_size > 16384
+            self.user_parts.append("" if self.omit_user else text)
+            if self.omit_user:
+                self.flush_user()
+            return
         data = {"session_update": kind}
         if kind in ("tool_call", "tool_call_update"):
             data.update({k: v for k, v in tool_details(u).items() if k != "args"})
-        elif kind in ("user_message_chunk", "agent_message_chunk"):
+        elif kind == "agent_message_chunk":
             data["text"] = preview(text, 16384)
         self.emit("history", data, "history")
+
+    def earlier_inputs(self):
+        tid, sid = self.task["task_id"], self.task["session_id"]
+        ordinal = int(self.turn["turn_id"][5:])
+        for row in self.store.db.execute("SELECT data FROM turns WHERE task=? AND number<? ORDER BY number",
+                                         (tid, ordinal)):
+            turn = json.loads(row[0])
+            saved = turn.get("_input", {})
+            if saved.get("session_id") != sid:
+                yield {}
+            elif saved.get("conflict") or turn.get("steers"):
+                yield {"ids": saved.get("ids", {})}
+            else:
+                yield saved
+
+    def reconcile(self):
+        self.flush_user()
+        result = self.replay.evidence(self.task["session_id"], self.turn, self.earlier_inputs())
+        self.replay = Replay()
+        return result
 
     def update(self, u):
         kind = u.get("sessionUpdate")
@@ -220,7 +288,28 @@ class Journal:
             self.history(u)
             return
         self.touch()
+        if kind == "user_message_chunk":
+            if self.turn and self.task["activity"] == "turn" and not self.turn["steers"]:
+                saved = self.turn.get("_input", {})
+                if self.echo is None or self.echo_turn != self.turn["turn_id"]:
+                    self.echo = Input()
+                    self.echo_turn = self.turn["turn_id"]
+                ids = identifiers(u)
+                if self.echo.conflicts(ids):
+                    saved["conflict"] = True
+                self.echo.add(u.get("content"))
+                self.echo.ids.update(ids)
+                if saved.get("digest") and self.echo.digest() == saved["digest"]:
+                    remember_ids(saved, self.echo.ids)
+            self.emit("native_update", {"update": {"sessionUpdate": kind}, "redacted": True, "truncated": False})
+            self.save()
+            return
+        self.echo = None
         if kind in WORK:
+            if self.turn and self.task["activity"] == "turn" and "turnId" in u:
+                ids = identifiers(u)
+                if "turnId" in ids:
+                    remember_ids(self.turn.get("_input", {}), {"turnId": ids["turnId"]})
             self.work()
         if kind in CHUNKS:
             content = u.get("content") or {}

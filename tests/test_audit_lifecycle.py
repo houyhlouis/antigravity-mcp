@@ -16,7 +16,7 @@ NEW = ["initialize", "session/new"]
 
 class LifecycleTests(LifecycleHarness):
     # Promote one finding at a time. Each run requires exactly one outcome.
-    repairs = {"AG-01", "AG-03"}
+    repairs = {"AG-01", "AG-02", "AG-03"}
 
     def check(self, finding, actual, *, baseline, repaired):
         self.assertEqual(actual, repaired if finding in self.repairs else baseline, finding)
@@ -97,6 +97,12 @@ class LifecycleTests(LifecycleHarness):
         self.assertEqual(receipt["summary"], result["final_message"])
         self.check("AG-02", result["final_message"], baseline=first_reply if partial else "",
                    repaired="" if partial else "Second answer")
+        if "AG-02" in self.repairs:
+            self.assertNotIn(first_reply, result["final_message"])
+            history = receipt["reconciliation"]["history"]
+            self.assertEqual(history["turn_id"], "turn-2")
+            self.assertEqual(history["status"], "unattributed" if partial else "restored")
+            self.assertTrue(history["reason"])
 
     async def test_ag02_replay_distinct_second_turn(self):
         for engine in ("acp", "headless"):

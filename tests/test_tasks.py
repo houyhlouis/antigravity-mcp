@@ -245,6 +245,7 @@ class TaskTest(Harness):
         self.assertTrue(r["reconciliation"]["unknown"])
         self.assertEqual(sum(m.get("method") == "session/prompt" for m in self.native()), 1)
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")  # Synthetic CLI eligible for the headless follow-up.
     async def test_replay_rebuilds_lost_evidence(self):
         for engine in ("acp", "headless"):
             for text in ("I will inspect the code.", "The failing test is in te", "All fixes are complete."):
@@ -301,8 +302,10 @@ class TaskTest(Harness):
         t = await self.start(mode="plan", model="gemini-3.8-flash-low", effort="low")
         tid = t["task_id"]
         await self.wait_for(tid, "completed")
-        with self.assert_code("native_rejected"):
+        before = self.native()
+        with self.assert_code("invalid_arguments"):
             await self.control("settings", tid, effort="max")
+        self.assertEqual(self.native(), before)
         r = await self.control("settings", tid, model="other", effort="medium")
         self.assertEqual(r["effort"], "medium")
         await self.control("close", tid)
@@ -350,7 +353,9 @@ class TaskTest(Harness):
         prompt = next(x for x in self.native() if x.get("method") == "session/prompt")["params"]["prompt"]
         self.assertEqual(prompt[1]["resource"]["text"], "some context")
         self.assertEqual(prompt[2]["mimeType"], "image/png")
-        init = self.native()[0]["params"]
+        self.assertEqual(self.native()[0].get("argv"), ["--version"])
+        self.assertEqual(self.native()[1]["method"], "initialize")
+        init = self.native()[1]["params"]
         self.assertEqual(init["clientInfo"], {"name": "antigravity-mcp", "version": __version__})
         self.assertEqual(init["clientCapabilities"]["elicitation"], {"form": {}})
         for field, value in (("images", ["note"]), ("context_files", [".gemini/secret"]), ("context_files", ["../config.toml"])):

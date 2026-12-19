@@ -5,7 +5,7 @@ import threading
 import time
 
 from . import headless, lifecycle as life
-from .agy_cli import agy_argv, resolve_agy
+from .agy_cli import agy_argv
 from .errors import BridgeError
 from .deferred_files import schema_file
 from .events import Journal
@@ -35,6 +35,7 @@ class PrintSession:
         self.closing = False
         self.reason = None
         self.identity_error = None
+        self.identity_verified = False
         self.run = self.consumer = self.waiter = None
         self.loop = asyncio.get_running_loop()
         self.queue = asyncio.Queue(maxsize=16)
@@ -78,14 +79,14 @@ class PrintSession:
         except Exception as exc:
             await self.queue.put(("lost", exc))
 
-    async def launch(self, args, text):
+    async def launch(self, args, text, executable):
         t, j = self.task, self.journal
         if t["turn_id"] and not t["session_id"]:
             raise BridgeError("state_conflict", "The previous run did not supply a conversation ID")
         settings = {**t.get("_headless_settings", {}), **{k: args[k] for k in SETTINGS if k in args}}
         token = life.next_turn_id(t) if "output_schema" in args else None
         schema = schema_file(self.store, t["task_id"], token)
-        argv = headless.build_argv(agy_argv(resolve_agy(self.service.config.agy_binary)), **settings,
+        argv = headless.build_argv(agy_argv(executable.path), **settings,
             agent=t["agent"], sandbox=t["sandbox"], add_dirs=t["add_dirs"], conversation_id=t["session_id"],
             schema_path=schema if "output_schema" in args else None, timeout_seconds=args.get("timeout_seconds"))
         self.run = headless.HeadlessRun(argv, cwd=t["workdir"], env=None, prompt_text=text,
@@ -97,7 +98,7 @@ class PrintSession:
         # The previous print process cannot identify this launch. Keep the
         # reservation durable until the worker publishes the new PID.
         with self.store.atomic():
-            j.turn = life.start_turn(t, args["prompt"])
+            j.turn = life.start_turn(t, args["prompt"], text)
             t["status"] = "starting"
             t["process"] = {"pid": None, "started_at": None, "alive": False, "exit_code": None}
             for field in ("previous_pid", "previous_start_identity", "_process_job", "_cleanup_started_ns"):
@@ -109,7 +110,13 @@ class PrintSession:
             if "output_schema" in args:
                 with os.fdopen(private_file(schema, os.O_CREAT | os.O_TRUNC | os.O_WRONLY), "wb") as out:
                     out.write(json_text(args["output_schema"]).encode())
-            pid = await finish_before_cancellation(self.service.workers.run(self.run.start))
+            def start():
+                # Keep stdin gated if the selected executable changed during launch.
+                executable.verify(self.service.config)
+                pid = self.run.start()
+                executable.verify(self.service.config)
+                return pid
+            pid = await finish_before_cancellation(self.service.workers.run(start))
             with self.store.atomic():
                 t["status"] = "running"
                 self.record_launch(pid)
@@ -274,26 +281,35 @@ class PrintSession:
 
     def bind_conversation(self, cid):
         t = self.task
+        if self.identity_verified and cid == t["session_id"]:
+            return True
         if (not isinstance(cid, str) or not cid or (t["session_id"] and t["session_id"] != cid)
                 or self.store.db.execute("SELECT id FROM tasks WHERE session=? AND id!=?", (cid, t["task_id"])).fetchone()):
             self.identity_error = BridgeError("invalid_response", "Antigravity reported an invalid or conflicting conversation ID")
             return False
         t["session_id"] = cid
+        life.bind_session(self.journal.turn, cid)
+        self.identity_verified = True
         return True
 
     def event(self, event):
         """Journal the event and return any stop call to run after the transaction."""
         t, j, kind = self.task, self.journal, event["kind"]
+        if self.identity_error:
+            return
+        if kind == "init" or "conversation_id" in event:
+            if not self.bind_conversation(event.get("conversation_id")):
+                self.malformed_event()
+                return self.run.interrupt
+        if kind == "step_identity":
+            return
         j.touch()
         if kind == "message_delta":
             j.chunk("message", event["text"])
             return
         j.flush()
         if kind == "init":
-            cid = event.get("conversation_id")
-            if not self.bind_conversation(cid):
-                self.malformed_event()
-                return self.run.interrupt
+            cid = event["conversation_id"]
             t["session_open"] = True
             # Only explicit settings become overrides on subsequent runs.
             t["model"] = event.get("model") or t["model"]
@@ -344,11 +360,13 @@ class PrintSession:
         verdict = report["outcome"]
         native = report["result"]
         turn = j.turn
-        if native and ("conversation_id" in native or not t["session_id"]) and not self.identity_error:
-            self.bind_conversation(native.get("conversation_id"))
+        if native and "conversation_id" in native and not self.identity_error:
+            self.bind_conversation(native["conversation_id"])
+        if verdict["status"] == "completed" and not self.identity_verified and not self.identity_error:
+            self.identity_error = BridgeError("invalid_response", "Antigravity did not confirm the conversation ID for this run")
         if not native or self.identity_error:
             turn["evidence_lost"] = True
-        if (not native and not self.reason and not report["interrupted"] and not report["stderr_tail"]
+        if (not native and not self.identity_error and not self.reason and not report["interrupted"] and not report["stderr_tail"]
                 and report["exit_code"] not in (0, 1, 2, 3)):
             life.lost(t, turn)
             return
@@ -374,7 +392,9 @@ class PrintSession:
         turn["next_steps"] = verdict.get("next_steps", [])
         if verdict.get("redacted"):
             turn["redacted"] = True
-        if isinstance(verdict["response"], str):
+        if self.identity_error:
+            turn["final_message"] = t["summary"] = ""
+        elif isinstance(verdict["response"], str):
             turn["final_message"] = verdict["response"]
             t["summary"] = preview(turn["final_message"], 16384)
         status = verdict["status"]

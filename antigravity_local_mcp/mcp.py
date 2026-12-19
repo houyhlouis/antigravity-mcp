@@ -7,6 +7,7 @@ import uuid
 from . import __version__, authority
 from .broker import ensure_broker
 from .contract import MCP_VERSIONS
+from .dispatch import NoReply
 from .errors import BridgeError
 from .ipc import rpc
 from .platforms import stdio_lines
@@ -177,6 +178,14 @@ class MCP:
                    "Inspect uncertain results with agy_get before sending new work. "
                    "Check the turn status and evidence for the coding outcome even when the read returns ok=true."})
 
+    async def _request(self, method, *, args, **options):
+        try:
+            return await rpc(self.config, method, args=args, **options)
+        except (OSError, EOFError) as exc:
+            # A timeout around the entire RPC can also occur after the broker committed.
+            refused = isinstance(exc, (FileNotFoundError, ConnectionRefusedError, PermissionError))
+            raise NoReply(method, args, name=options.get("name"), attempted=not refused) from exc
+
     async def call(self, rid, p):
         name = p.get("name")
         if not isinstance(name, str) or name not in BY_NAME:
@@ -185,29 +194,33 @@ class MCP:
         tag = None
         try:
             a = arguments(name, p.get("arguments", {}))
-            await ensure_broker(self.config)
+            try:
+                await ensure_broker(self.config)
+            except (OSError, EOFError, NoReply) as exc:
+                # A failed startup probe precedes any attempt to send this tool call.
+                raise NoReply("tool", a, name=name, attempted=False) from exc
             if name == "agy_review_request":
                 value = await self.review(a["request_id"])
             else:
                 if name == "agy_events" and a.get("wait_seconds", 0)>0:
                     tag = str(uuid.uuid4())
-                value = await rpc(self.config, "tool", name=name, args=a, poll_id=tag)
+                value = await self._request("tool", name=name, args=a, poll_id=tag)
             envelope = success(public_result(value, name, a))
         except asyncio.CancelledError:
             if tag:
                 try:
                     await rpc(self.config, "cancel_poll", poll_id=tag, timeout=2)
-                except (OSError, BridgeError):
+                except (OSError, EOFError, BridgeError):
                     pass
             return
         except Exception as exc:
             error = exc if isinstance(exc, BridgeError) else BridgeError(
-                "transport_unavailable" if isinstance(exc, OSError) else "internal_error", "Unable to complete the local tool call")
+                "transport_unavailable" if isinstance(exc, (OSError, EOFError)) else "internal_error", "Unable to complete the local tool call")
             envelope = public_result(failure(error))
         self.write(id=rid, result=result(envelope, self.version >= "2025-06-18"))
 
     async def review(self, rid):
-        req = await rpc(self.config, "review_form", args={"request_id": rid})
+        req = await self._request("review_form", args={"request_id": rid})
         elic = self.capabilities.get("elicitation")
         if self.version < "2025-06-18" or not isinstance(elic, dict) or (elic and "form" not in elic):
             raise authority.human_required(rid, config=self.config)
@@ -233,6 +246,11 @@ class MCP:
             content = value.get("content")
             validate(content, {**form["requestedSchema"], "additionalProperties": False}, code="invalid_response")
             response = content if req["kind"] == "permission" else {"content": content}
-            return await rpc(self.config, "human_client", args={"request_id": rid, "response": response})
+            try:
+                return await self._request("human_client", args={"request_id": rid, "response": response})
+            except NoReply as exc:
+                if "task_id" in req:
+                    exc.ids["task_id"] = req["task_id"]
+                raise
         finally:
             self.pending_ui.pop(key, None)

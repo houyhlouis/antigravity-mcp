@@ -216,8 +216,13 @@ class StreamParser:
             events.extend(self._text(finish=True))
         if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta", ""), str):
             self._pending_step = meta
-            events.extend(self._text(step.get("text_delta", ""), finish=step.get("state") == "DONE"))
+            fragments = self._text(step.get("text_delta", ""), finish=step.get("state") == "DONE")
+            events.extend(fragments)
             if step.get("text_delta"):
+                # Text redaction can buffer this entire fragment. Preserve its
+                # parent ID before the next step replaces the buffered metadata.
+                if "conversation_id" in meta and not any("conversation_id" in item for item in fragments):
+                    events.append({"kind": "step_identity", "conversation_id": meta["conversation_id"]})
                 return events
         if isinstance(step.get("tool_info"), dict) or step.get("step_type") == "tool":
             info = _clean(step["tool_info"]) if isinstance(step.get("tool_info"), dict) else {}

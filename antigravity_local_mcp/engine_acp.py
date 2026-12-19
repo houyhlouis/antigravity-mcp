@@ -5,7 +5,8 @@ from contextlib import asynccontextmanager
 
 from . import __version__, authority, lifecycle as life
 from .acp import Peer
-from .agy_cli import agy_argv, compatibility, resolve_agy
+from .acp_settings import SettingsChange, check_dispatch
+from .agy_cli import agy_argv, compatibility
 from .contract import ACP_VERSION, CLIENT_CAPABILITIES, object_field, session_capabilities
 from .errors import BridgeError
 from .path_identity import same_object
@@ -36,16 +37,17 @@ async def initialize(peer):
     if type(init.get("protocolVersion")) is not int or init["protocolVersion"] != ACP_VERSION:
         raise BridgeError("agy_unsupported", "Antigravity must support ACP protocol version 1")
     version = object_field(init, "agentInfo").get("version")
-    if version and compatibility(version)["status"] == "unsupported":
+    info = compatibility(version)
+    if version is not None and info["status"] == "unsupported":
         raise BridgeError("agy_unsupported", "Antigravity 1.5.0 or later is required")
     capabilities = object_field(init, "agentCapabilities")
     if "promptCapabilities" in capabilities:
         capabilities["promptCapabilities"] = object_field(capabilities, "promptCapabilities")
-    return capabilities
+    return capabilities, info["version"]
 
 
 @asynccontextmanager
-async def query_peer(config, cwd, update=None):
+async def query_peer(service, cwd, update=None):
     def reject(msg):
         if "id" in msg:
             if msg["method"] == "session/request_permission":
@@ -58,24 +60,27 @@ async def query_peer(config, cwd, update=None):
         elif update and msg["method"] == "session/update":
             update(msg["params"])
     peer = Peer(reject, lambda _:None, lambda _:None)
-    argv = [*agy_argv(resolve_agy(config.agy_binary)), "acp"]
-    if config.disable_telemetry:
+    executable = await service.workers.run(service.native.check_engine, "acp")
+    argv = [*agy_argv(executable.path), "acp"]
+    if service.config.disable_telemetry:
         argv.append("--disable-telemetry")
     try:
         await peer.start(argv, cwd, None)
-        yield peer, session_capabilities(await initialize(peer))
+        capabilities, version = await initialize(peer)
+        await service.workers.run(executable.verify, service.config)
+        yield peer, session_capabilities(capabilities), version
     finally:
         await peer.close()
 
 
-async def list_sessions(config, cwd):
-    async with query_peer(config, cwd) as (peer, caps):
+async def list_sessions(service, cwd):
+    async with query_peer(service, cwd) as (peer, caps, _):
         if "list" not in caps:
             raise optional("session/list")
         return await session_entries(peer, cwd)
 
 
-async def replay_conversation(config, task, journal):
+async def replay_conversation(service, task, journal):
     """Use ACP solely to read native history. No native prompt or setting is sent."""
     sid, cwd = task["session_id"], task["workdir"]
     def update(params):
@@ -85,7 +90,7 @@ async def replay_conversation(config, task, journal):
         journal.history_mode = False
         if reply.get("sessionId", sid) != sid:
             raise BridgeError("invalid_response", "Loaded conversation ID differs from the requested ID")
-    async with query_peer(config, cwd, update) as (peer, caps):
+    async with query_peer(service, cwd, update) as (peer, caps, version):
         if "load" not in caps:
             raise optional("session/load")
         journal.history_mode = True
@@ -93,6 +98,7 @@ async def replay_conversation(config, task, journal):
             await peer.request("session/load", {"sessionId": sid, "cwd": cwd, "mcpServers": []}, on_result=loaded)
             if "close" in caps:
                 await peer.request("session/close", {"sessionId": sid})
+            return version
         finally:
             journal.history_mode = False
 
@@ -130,6 +136,8 @@ class Session:
         self.closing = False
         self.close_reason = None
         self.native_close = "not_requested"
+        self.applying = None
+        self.confirmed_mode = None
         self.interrupt_timer = None
         self.early = []
 
@@ -141,9 +149,11 @@ class Session:
         if method not in session_capabilities(self.task["capabilities"]):
             raise optional("session/" + method)
 
-    async def open(self, method, args=None):
+    async def open(self, method, args=None, *, executable=None):
         t, journal = self.task, self.journal
-        argv = agy_argv(resolve_agy(self.service.config.agy_binary)) + ["acp"]
+        if executable is None:
+            executable = await self.service.workers.run(self.service.native.check_engine, "acp")
+        argv = agy_argv(executable.path) + ["acp"]
         for path in t["add_dirs"]:
             argv += ["--add-dir", path]
         if t["agent"]:
@@ -172,7 +182,9 @@ class Session:
                 if process.returncode is not None:
                     self.record_exit(process.returncode)
                 journal.save()
-        t["capabilities"] = await initialize(self.peer)
+        t["capabilities"], self.agent_version = await initialize(self.peer)
+        await self.service.workers.run(executable.verify, self.service.config)
+        t["_agy_identity"] = list(executable)
         check_capabilities(t["capabilities"], args or {})
         params = {"cwd": t["workdir"], "mcpServers": []}
         if method != "new":
@@ -231,7 +243,17 @@ class Session:
                 if not t["session_id"] and len(self.early) < 64:
                     self.early.append(msg)
                 elif params.get("sessionId") == t["session_id"]:
-                    j.update(params["update"])
+                    update = params["update"]
+                    j.update(update)
+                    if not j.history_mode and update.get("sessionUpdate") in ("config_option_update", "current_mode_update"):
+                        guarded = t.get("mode_confirmation_required")
+                        if self.applying:
+                            self.applying.observe()
+                        elif self.confirmed_mode is not None and t["mode"] != self.confirmed_mode:
+                            t["mode_confirmation_required"] = True
+                        if not guarded and t.get("mode_confirmation_required"):
+                            # Commit the guard with this notification's observed mode.
+                            self.store.save_task(t)
             else:
                 j.flush()
                 j.unknown({"method": method, "params": params})
@@ -299,57 +321,33 @@ class Session:
         return {"answered": True, "request_id": rid, "decision": decision}
 
     async def settings(self, args, restore=False):
-        t = self.task
-        for field in ("mode", "model", "effort"):
-            value = args.get(field)
-            if value is None:
-                continue
-            matches_model_option = field == "model" and any(
-                item.get("id") == "model" and item.get("currentValue") == value for item in t["config_options"])
-            if restore and (t[field] == value or matches_model_option):
-                continue
-            params = {"sessionId": t["session_id"]}
-            if field == "mode":
-                ids = [m["id"] for m in t["available_modes"]]
-                if value not in ids:
-                    raise BridgeError("invalid_arguments", "Mode is unavailable in this session", available_modes=ids)
-                method = "session/set_mode"
-                params["modeId"] = value
-            elif field == "model" and any(x["modelId"] == value for x in t["available_models"]):
-                method = "session/set_model"
-                params["modelId"] = value
-            else:
-                method = "session/set_config_option"
-                params.update(configId="model" if field == "model" else "thought_level", value=value)
-                if field == "model":
-                    offered = [item.get("value") for option in t["config_options"] if option["id"] == "model"
-                               for group in option.get("options", []) for item in group.get("options", [group])]
-                    if value not in offered:
-                        raise BridgeError("invalid_arguments", "Choose a model offered by this session", available_models=t["available_models"])
-            reply = await self.peer.request(method, params)
-            if "configOptions" in reply:
-                options(t, reply["configOptions"])
-            t[field] = value
-            self.journal.touch()
-            if field == "mode":
-                for opt in t["config_options"]:
-                    if opt["id"] == "mode":
-                        opt["currentValue"] = value
-            self.journal.emit("mode" if field == "mode" else "config", {field: value}, "system")
-            self.journal.save()
+        self.applying = SettingsChange(self, args.get("request_id"))
+        try:
+            return await self.applying.apply(args, restore=restore)
+        finally:
+            # Keep the agreed mode beyond this request. A later notification
+            # is evidence of a change, never the caller's confirmation.
+            if self.applying.acknowledged or (restore and args.get("mode") == self.task["mode"]):
+                self.confirmed_mode = self.applying.expected.get("mode")
+            self.applying = None
 
-    def prompt(self, args, content):
+    def prompt(self, args, content, receipt=None):
         t, j = self.task, self.journal
         steer = bool(args.get("steer"))
         if self.closing or not t["session_open"] or self.peer.process.returncode is not None:
             raise BridgeError("state_conflict", "The native session is no longer open")
         if not steer and (self.outstanding or t["turn_status"] == "running"):
             raise BridgeError("state_conflict", "The previous turn has not settled")
+        try:
+            check_dispatch(t, args, receipt)
+        except BridgeError:
+            j.save()
+            raise
         j.flush()
         j.touch()
         if not steer:
             j.settle("follow_up")
-            j.turn = life.start_turn(t, args["prompt"])
+            j.turn = life.start_turn(t, args["prompt"], content)
             j.new_message = True
             self.usage = {}
         else:

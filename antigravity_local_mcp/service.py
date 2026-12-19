@@ -8,11 +8,13 @@ from contextlib import suppress
 from weakref import WeakValueDictionary
 
 from . import __version__, authority, lifecycle as life
+from .acp_settings import affected, forget_values
+from .agy_cli import ACP_LOAD_FIX, stable_since
 from .engine_acp import Session, list_sessions, replay_conversation
 from .engine_headless import PrintSession
 from .deferred_files import DeferredFiles
 from .native_queries import NativeQueries, Workers
-from .prompts import check_capabilities, check_stored_settings, known_models, prepare, settings
+from .prompts import check_capabilities, check_stored_settings, current_setting, known_models, prepare, settings
 from .workspace_ops import Workspaces, scope
 from .contract import session_capabilities
 from .errors import BridgeError
@@ -28,6 +30,15 @@ CLOSE_BEFORE_RESUME = "Use agy_close to stop the owned native session before cal
 def compact(t):
     return {k: t[k] for k in ("task_id", "project_id", "engine", "name", "session_id", "status", "turn_id", "turn_status",
                               "activity", "summary", "stop_reason", "session_open", "error", "revision", "redacted") if k in t}
+
+
+def replay_diagnostics(history, version):
+    if "history" in history:
+        history["history"]["agent_version"] = version
+        if not stable_since(version, ACP_LOAD_FIX):
+            history["history"]["version_warning"] = (
+                "Cannot confirm the agy 1.5.15 fixes for early session/load replies and truncated history.")
+    return history
 
 
 def previous_tree_absent(task):
@@ -72,9 +83,12 @@ class Service:
             for t in self.store.rows("SELECT data FROM tasks"):
                 process = t["process"]
                 pending = process.get("cleanup_pending", False)
+                setting = t.pop("_pending_setting", None)
+                if setting:
+                    forget_values(t, affected(setting))
                 launching = (t["engine"] == "headless" and not process["alive"] and not pending
                              and (t["turn_status"] == "running" or t["status"] in ("running", "interrupting")))
-                if not launching and not pending and not process["alive"] and t["status"] != "starting":
+                if not setting and not launching and not pending and not process["alive"] and t["status"] != "starting":
                     continue
                 turn = self.store.turn(t["task_id"], t["turn_id"]) if t["turn_id"] else None
                 if launching:
@@ -84,7 +98,7 @@ class Service:
                     t.pop("_process_job", None)
                     t.pop("_cleanup_started_ns", None)
                 unfinished = turn and turn["ended_at"] is None
-                life.lost(t, turn, uncertain=pending and t["status"] != "needs_resume")
+                life.lost(t, turn, uncertain=bool(setting) or (pending and t["status"] != "needs_resume"))
                 if launching and unfinished:
                     self.store.event(t, "turn_completed", "turn", {"status": "unknown", "stop_reason": None,
                                                                   "usage": turn["usage"]})
@@ -274,7 +288,7 @@ class Service:
             project = self.checked_project(a)
             if a["action"] == "list":
                 async with self.list_slots:
-                    return await list_sessions(self.config, project["path"])
+                    return await list_sessions(self, project["path"])
             return await self.import_session(a, project)
         if name == "status":
             installation = await self.workers.run(self.native.status)
@@ -329,6 +343,7 @@ class Service:
                 return await self.workers.run(db.artifact_page, *page)
         if view == "result":
             turn = db.turn(t["task_id"], a.get("turn_id", t["turn_id"]))
+            turn = {k: v for k, v in turn.items() if not k.startswith("_")}
             if len(turn["final_message"].encode()) > 256 << 10:
                 turn["final_message_artifact"] = db.artifact(t["task_id"], turn["final_message"])
                 turn["final_message"] = preview(turn["final_message"], 16384)
@@ -354,19 +369,22 @@ class Service:
             if not current or current[0].get("checkout_id") != tree["checkout_id"]:
                 raise BridgeError("state_conflict", "The original managed worktree was cleaned up or replaced")
 
-    async def preflight_native_settings(self, t, args):
+    async def preflight_native_settings(self, t, args, *, continuing=False):
+        executable = await self.workers.run(self.native.check_engine, t["engine"], continuing=continuing)
         if "model" not in args and "effort" not in args:
-            return
+            return executable
         known = set()
         for row in self.store.db.execute("SELECT data FROM tasks WHERE session IS NOT NULL ORDER BY created DESC"):
             old = json.loads(row[0])
-            if old["workdir"] == t["workdir"] and old["agent"] == t["agent"] and old["engine"] == "acp":
+            if (old["workdir"] == t["workdir"] and old["agent"] == t["agent"] and old["engine"] == "acp"
+                    and old.get("_agy_identity") == list(executable)):
                 known = known_models(old)
                 break
         model = args.get("model")
         if model is None and t["engine"] == "headless":
             model = t.get("_headless_settings", {}).get("model")
         await self.workers.run(self.native.check_settings, model, args.get("effort"), known)
+        return executable
 
     async def rollback_launch(self, session, reason):
         """Do not restore or discard a task record if its new process is still owned."""
@@ -460,15 +478,15 @@ class Service:
         async def launch():
             try:
                 async with self.lock(t["task_id"]):
-                    await self.preflight_native_settings(t, a)
+                    executable = await self.preflight_native_settings(t, a)
                     if self.stopping:
                         raise BridgeError("state_conflict", "Broker stopped before the native turn started")
                     if t["engine"] == "headless":
-                        await session.launch(a, contents)
+                        await session.launch(a, contents, executable)
                     else:
-                        await session.open("new", a)
-                        await session.settings(a)
-                        session.prompt(a, contents)
+                        await session.open("new", a, executable=executable)
+                        receipt = await session.settings(a)
+                        session.prompt(a, contents, receipt)
                 if t["engine"] == "headless" and not session.ready.is_set():
                     # A delayed init must not hold the task control lock or
                     # prevent an interrupt. The native process already exists.
@@ -543,7 +561,7 @@ class Service:
         t.pop("_process_job", None)
         return receipt
 
-    async def reopen(self, t, replay):
+    async def reopen(self, t, replay, args):
         previous = self.check_previous(t)
         if t["process"].get("cleanup_pending"):
             await self.verify_previous_cleanup(t)
@@ -558,26 +576,38 @@ class Service:
             project_path(self.config, t["workdir"])
             self.check_folders([t["workdir"], *t["add_dirs"]], t["task_id"])
             self.files.schema(t)
-            turn = replayed = None
+            turn = replayed = version = None
             if replay:
                 reservation = await self.reserve(t)
                 try:
-                    await replay_conversation(self.config, t, reservation.journal)
-                    turn, replayed = reservation.journal.turn, reservation.journal.replay_text
+                    version = await replay_conversation(self, t, reservation.journal)
+                    turn, replayed = reservation.journal.turn, reservation.journal.reconcile()
                 finally:
                     self.reserved.pop(t["task_id"], None)
                     self.depart(reservation)
-            life.restored(t, turn, replayed)
+            history = life.restored(t, turn, replayed)
             if turn:
                 self.store.save_turn(t["task_id"], turn)
             t["session_open"] = False
             life.claims(t)
             self.store.save_task(t)
             unknown = ["Outcome of the previous print-mode run"] if t["turn_status"] == "unknown" else []
+            if not replay:
+                unknown.append("Native conversation identity and availability were not checked during local resume.")
             return {"before": before, "previous_process": previous, "after": life.snapshot(t),
+                    "native_identity_verified": replay, **replay_diagnostics(history, version),
                     "unknown": unknown, "next_steps": inspect if unknown else ["Send a follow-up to continue this conversation."]}
         old = deepcopy(t)
-        requested = {k: t.get(k) for k in SETTINGS}
+        # On an implicit reopen, check the follow-up and restored values
+        # together against the fresh offer before changing either.
+        requested = {k: args.get(k, t.get(k)) for k in SETTINGS}
+        if "model" in args and "effort" not in args and not current_setting(t, "model", args["model"]):
+            # A different model owns its effort default, just as on a live send.
+            requested["effort"] = None
+        if t.get("mode_confirmation_required"):
+            # A surprising observation is not an operator preference.
+            requested["mode"] = args.get("mode")
+        requested["request_id"] = args["request_id"]
         project_path(self.config, t["workdir"])
         for path in t["add_dirs"]:
             project_path(self.config, path)
@@ -585,13 +615,18 @@ class Service:
         try:
             life.opening(t)
             s.journal.save()
-            await s.open("load" if replay else "resume")
-            await s.settings(requested, restore=True)
-            life.restored(t, s.journal.turn, s.journal.replay_text)
+            await s.open("load" if replay else "resume", args)
+            receipt = await s.settings(requested, restore=True)
+            if "mode" in args:
+                t.pop("mode_confirmation_required", None)
+            history = life.restored(t, s.journal.turn, s.journal.reconcile() if replay else None)
             s.journal.touch()
             s.journal.save()
-        except BaseException:
+        except BaseException as exc:
             await self.rollback_launch(s, "resume_failed")
+            if isinstance(exc, BridgeError) and "settings_receipt" in exc.extra:
+                old.update({k: t[k] for k in (*SETTINGS, "config_options", "available_modes", "available_models",
+                                              "_agy_identity")})
             t.update(old)
             s.journal.save()
             raise
@@ -602,8 +637,13 @@ class Service:
             unknown.append("Outcome of background work when contact was lost")
         if t["background"]["subagents_possibly_running"]:
             unknown.append("Whether native subagents are still running")
+        steps = inspect if unknown else []
+        if t.get("mode_confirmation_required"):
+            steps.append("Confirm an explicit permission mode with agy_settings or agy_send before continuing.")
         return {"before": before, "previous_process": previous, "after": life.snapshot(t),
-                "unknown": unknown, "next_steps": inspect if unknown else []}
+                "native_identity_verified": True, **replay_diagnostics(history, s.agent_version),
+                **({"settings_receipt": receipt} if receipt else {}),
+                "unknown": unknown, "next_steps": steps}
 
     async def control(self, name, a):
         tid = a["task_id"]
@@ -643,21 +683,28 @@ class Service:
             self.check_previous(t)
             if s or t["status"] not in life.LOST | {"closed", "interrupted"}:
                 raise BridgeError("state_conflict", "The conversation must be closed or awaiting recovery")
-            return {**{"task_id": tid}, "reconciliation": await self.reopen(t, a.get("replay_history", False)), **compact(t)}
+            return {"reconciliation": await self.reopen(t, a.get("replay_history", False), a), **compact(t)}
         if t["status"] in life.LOST:
             self.check_previous(t)
             raise BridgeError("state_conflict", "Use agy_resume to reconcile this task")
         if "expected_turn_id" in a and t["turn_id"] != a["expected_turn_id"]:
             raise BridgeError("stale_turn", "The expected turn is no longer current", ids={"turn_id": t["turn_id"]})
+        if name == "send" and t.get("mode_confirmation_required") and "mode" not in a:
+            raise BridgeError("state_conflict", "A previous settings change left the permission mode unconfirmed.",
+                              next_steps=["Check agy_capabilities and supply an explicit mode with agy_settings or agy_send."])
         if name == "settings":
             settings(a)
             if s and t["engine"] == "acp":
                 await s.settings(a)
             else:
                 check_stored_settings(t, a)
-                if t["engine"] == "headless":
+                if t["engine"] == "headless" and ("model" in a or "effort" in a):
                     await self.preflight_native_settings(t, a)
+                if t["engine"] == "acp" and "model" in a and not current_setting(t, "model", a["model"]):
+                    forget_values(t, ("effort",))
                 t.update({k: a[k] for k in SETTINGS if k in a})
+                if "mode" in a:
+                    t.pop("mode_confirmation_required", None)
                 if t["engine"] == "headless":
                     t.setdefault("_headless_settings", {}).update({k: a[k] for k in SETTINGS if k in a})
                 self.store.save_task(t)
@@ -687,10 +734,10 @@ class Service:
             if t["engine"] == "headless":
                 if not t["session_id"]:
                     raise BridgeError("state_conflict", "No native headless conversation is available")
-                await self.preflight_native_settings(t, a)
+                executable = await self.preflight_native_settings(t, a, continuing=True)
                 s = await self.reserve(t)
                 try:
-                    await s.launch(a, content)
+                    await s.launch(a, content, executable)
                 except BridgeError as exc:
                     if not t["process"].get("cleanup_pending"):
                         life.failed(t, exc)
@@ -700,19 +747,27 @@ class Service:
                 finally:
                     self.reserved.pop(tid, None)
                 return compact(t)
-            if not s:
+            reopened = not s
+            receipt = None
+            if reopened:
                 check_stored_settings(t, a)
                 if t["status"] not in ("closed", "interrupted"):
                     raise BridgeError("state_conflict", "Session is unavailable")
-                await self.reopen(t, False)
+                reconciliation = await self.reopen(t, False, a)
+                receipt = reconciliation.get("settings_receipt")
                 s = self.sessions[tid]
             self.reserved[tid] = [t["workdir"], *t["add_dirs"]]
             try:
                 check_capabilities(t["capabilities"], a)
-                await s.settings(a)
+                if not reopened:
+                    receipt = await s.settings(a)
                 if steer and (not s.outstanding or t["turn_id"] != a["expected_turn_id"]):
                     raise BridgeError("stale_turn", "The turn finished while applying settings")
-                s.prompt(a, content)
+                s.prompt(a, content, receipt)
+            except BridgeError as exc:
+                if receipt:
+                    exc.extra.setdefault("settings_receipt", receipt)
+                raise
             finally:
                 self.reserved.pop(tid, None)
         return compact(t)

@@ -142,11 +142,14 @@ class TerminalEvidence(LifecycleHarness):
         self.assertNotIn(tid, self.service.sessions)
         self.assertFalse(self.store.task(tid)["claims"])
         self.assertEqual(self.store.turn(tid, turn)["status"], "failed")
+        if not follow:
+            calls.append({"argv": ["--version"], "cwd": str(self.config.state_dir / "scratch")})
         self.assertEqual(calls, self.native())
 
     async def test_first_launch_snapshot_before_pid_publication(self):
         await self.launch_snapshot(follow=False)
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_followup_snapshot_before_pid_publication(self):
         await self.launch_snapshot(follow=True)
 
@@ -226,12 +229,14 @@ class TerminalEvidence(LifecycleHarness):
         self.assertEqual([r["message"]["content"] for r in self.native() if r.get("event") == "user"],
                          ["first"] if follow else [])
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_cancel_followup_after_spawn_before_pid_commit(self):
         await self.cancel_held_launch(follow=True)
 
     async def test_cancel_first_launch_job_after_spawn_before_pid_commit(self):
         await self.cancel_held_launch(follow=False)
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_cancelled_followup_keeps_unconfirmed_cleanup_until_explicit_close(self):
         await self.cancel_held_launch(follow=True, failed_cleanup=True)
 
@@ -262,6 +267,7 @@ class TerminalEvidence(LifecycleHarness):
         self.assertTrue(denied)
         self.assertFalse(self.store.db.in_transaction)
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_pid_commit_failure_discards_held_input_and_reaps_first_and_later_processes(self):
         for follow in (False, True):
             with self.subTest(follow=follow):
@@ -290,6 +296,7 @@ class TerminalEvidence(LifecycleHarness):
                     self.assertEqual(kinds.count(kind), 1, kind)
         self.assertEqual([r["message"]["content"] for r in self.native() if r.get("event") == "user"], ["first"])
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_failed_followup_keeps_partial_launch_until_cleanup_is_verified(self):
         tid = (await self.start("first", engine="headless"))["task_id"]
         await self.ended(tid)
@@ -306,6 +313,7 @@ class TerminalEvidence(LifecycleHarness):
         self.assertFalse(self.store.task(tid)["claims"])
         self.assertEqual([r["message"]["content"] for r in self.native() if r.get("event") == "user"], ["first"])
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_waiter_thread_start_failure_observes_the_same_print_run(self):
         start = threading.Thread.start
         failures = []
@@ -355,6 +363,7 @@ class TerminalEvidence(LifecycleHarness):
         await self.check_exit(tid)
         self.assertEqual(sum(row.get("event") == "user" for row in self.native()), 1)
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_optional_accounting_and_immediate_followup(self):
         for usage, expected in ((None, {}), ([], {}), ("bad", {}),
                                 ({"input_tokens": 7, "bad": True, "negative": -2, "other": [], "huge": 10**400},
@@ -395,6 +404,7 @@ class TerminalEvidence(LifecycleHarness):
                 self.assertNotEqual(result["stop_reason"], "end_turn")
                 self.assertEqual((await self.control("close", tid))["status"], "closed")
 
+    @patch.dict(os.environ, FAKE_AGY_VERSION="1.5.21")
     async def test_multiple_pending_blobs_recover_on_restart_without_repeating_work(self):
         observations = []
         reader = Store(self.config.state_dir)

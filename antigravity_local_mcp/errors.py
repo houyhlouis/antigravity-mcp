@@ -35,6 +35,7 @@ CODES = {
     # Installation and stored data
     "agy_not_found": "The Antigravity CLI executable was not found",
     "agy_unsupported": "The installed Antigravity CLI is too old or lacks ACP",
+    "unsafe_headless_continuation": "The CLI cannot guarantee headless conversation identity",
     "broker_identity_mismatch": "A broker from a different version or configuration is running",
     "state_newer_schema": "The state database was written by a newer version",
     "state_invalid": "Stored data failed a consistency check",
