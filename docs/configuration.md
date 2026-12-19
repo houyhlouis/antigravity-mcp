@@ -4,7 +4,7 @@
 
 **No configuration file is needed.** Projects are chosen by the main agent at run time with `agy_projects` or a `workdir` argument, and Antigravity's own settings (models, permission rules, rules files, skills, MCP servers) stay in Antigravity.
 
-Create a settings file only to change one of the defaults below.
+Create a settings file only to change a default. See the [annotated configuration example](../config.example.toml). For a running installation, [stop the broker before creating or editing the file](#before-changing-settings).
 
 ## Where the file is
 
@@ -13,7 +13,7 @@ Create a settings file only to change one of the defaults below.
 | macOS, Linux | `~/.config/antigravity-mcp/config.toml` (or `$XDG_CONFIG_HOME/antigravity-mcp/config.toml`) |
 | Windows | `%APPDATA%\AntigravityMCP\config.toml` |
 
-The file is read when it exists. To use another file, pass `--config /absolute/path/config.toml` before the command, for example `python3 server.py --config /path/config.toml serve`, and use the same option for `stop`, `status`, `doctor` and `review`.
+The default file is read when it exists. To select another file, pass `--config` before the command, for example `python3 /path/to/server.py --config /path/to/config.toml serve`. Use the same absolute configuration path for `stop`, `status`, `doctor` and `review`. See the [source and package commands](installation.md#running-the-broker-by-hand).
 
 Keep the file private (`chmod 600` on macOS and Linux) and outside every project folder that you give to Antigravity. Unknown keys are errors, so a typo is never silently ignored.
 
@@ -24,10 +24,10 @@ Keep the file private (`chmod 600` on macOS and Linux) and outside every project
 | `agy_binary` | `"agy"` | The Antigravity CLI program: a plain command name, looked up only in the absolute folders of `PATH`, or an absolute path. On Windows it must be the native `agy.exe`. See [How agy is found](#how-agy-is-found) |
 | `state_dir` | `~/.local/state/antigravity-mcp` (macOS/Linux, or `$XDG_STATE_HOME/antigravity-mcp`); `%LOCALAPPDATA%\AntigravityMCP` (Windows) | Private folder for the broker's database, logs and socket. An absolute path. On macOS the socket path inside it must fit in 100 bytes, on Linux in 107 |
 | `max_live_sessions` | `4` | How many `agy` processes may run at the same time (1–16). Each uses about 230 MB of memory and your Antigravity quota. When the limit is reached, the least recently used quiet task is closed (it can be resumed); if none can be closed, `agy_start` fails with `too_many_tasks` |
-| `approval_relay` | `false` | If `true`, the main agent may **approve** Antigravity's permission prompts on your behalf. Leave it off unless you fully trust the main agent. Not needed for Antigravity's own Auto mode |
+| `approval_relay` | `false` | If `true`, the main agent may grant an offered **one-time approval** on your behalf. Leave it off unless you fully trust the main agent. Antigravity's own Auto mode works independently |
 | `idle_close_minutes` | `30` | Close an `agy` process after this many minutes without activity, when nothing reserves its folder. The next `agy_send` reopens the conversation. `0` keeps processes open until the task is closed |
 | `background_quiet_seconds` | `15` | After the agent's own background activity, how long without updates before it counts as settled |
-| `subagent_stall_seconds` | `300` | How long a task that started native subagents may stay silent before the server warns that a subagent may be waiting for an approval it cannot forward |
+| `subagent_stall_seconds` | `300` | Quiet time before the server can warn of a [possible subagent wait](usage.md#background-work-and-native-subagents). Check `agy_requests` for actual questions or permissions |
 | `worktrees` | `true` | Enables `agy_worktrees` and the `worktree` argument of `agy_start` (needs Git 2.36 or newer) |
 | `worktree_root` | not set | Where new worktrees go instead of `REPO.worktrees/NAME` next to the repository. An absolute folder of its own |
 | `disable_telemetry` | `false` | Adds Antigravity's documented `--disable-telemetry` flag when the server starts `agy acp` |
@@ -51,15 +51,11 @@ agy_binary = 'C:\Users\me\AppData\Local\Programs\agy\agy.exe'
 
 Paths in the settings file must **not** start with `~`: `state_dir` and `worktree_root` must be absolute paths, and `agy_binary` and `git_binary` must be an absolute path or a plain command name looked up in `PATH` (values starting with `~`, such as `agy_binary = "~/.local/bin/agy"` or `state_dir = "~/state"`, are rejected at startup with `invalid_arguments`). The `--config` file path on the command line and folder arguments of the tools (for example `workdir`, `path` and `repo`, which must still be absolute after expansion and must not be your home folder itself) do expand a leading `~`. Environment variables such as `$HOME` or `%USERPROFILE%` are never expanded.
 
-## After changing the file
+## Before changing settings
 
-The broker keeps running in the background and remembers how it was started. After a change, stop it so that the next tool call starts a new one with the new settings:
+Each stdio adapter keeps the configuration fingerprint and endpoint it loaded at startup. An existing client may keep talking to the old broker after a file edit. A new client with different settings at the same endpoint can get `broker_identity_mismatch`. A different `state_dir` selects a separate endpoint and database, leaving the old broker and its tasks in place.
 
-```bash
-python3 server.py stop
-```
-
-Until you do, tool calls fail with `broker_identity_mismatch`.
+Follow the [upgrade checklist and stop commands](installation.md#updating). Finish or reconcile work, quit all clients and stop the broker with the **original configuration and environment**. Back up the entire protected state directory while stopped. Then change settings, restart every client and stdio adapter, and verify the endpoint with `doctor --json` and the running configuration with `agy_status`.
 
 ## How agy is found
 
@@ -68,11 +64,13 @@ Until you do, tool calls fail with `broker_identity_mismatch`.
 - A relative path such as `./agy` is rejected, because the broker runs from a different folder.
 - On Windows, `.cmd`, `.bat` and `.ps1` launchers are refused; use the native `agy.exe`.
 
+When the resolved executable changes, the broker refreshes its version and capability information. Check `agy_status` after upgrading. Both engines need a recognizable `agy` version of 1.5.0 or newer. [Headless follow-ups](tools.md#native-identity-and-history-replay) require stable 1.5.20 or newer.
+
 ## Antigravity's own settings
 
-The server does not change Antigravity's settings. Everything you configure for `agy` applies to the tasks it starts, because they are ordinary `agy` sessions under your OS account:
+The server leaves Antigravity's global settings and permission rules in place. Task settings can override defaults for that conversation. Use `agy_capabilities` to check the options offered to an ACP task before changing its [mode, model or effort](tools.md#acp-settings).
 
 - **Permission rules** (`/permissions`, or `permissions.allow` / `ask` / `deny` in `~/.gemini/antigravity-cli/settings.json`) decide which actions ask. Allow rules are the safe way to get fewer prompts.
 - **Agent Mode** (`/config`) is the default mode of new tasks when `agy_start` has no `mode` argument.
-- **Rules, skills, plugins, MCP servers and custom agents** from your home folder and the project's `.agents/` folder are loaded as usual.
-- **Sign-in method.** `agy` uses the sign-in cached for your OS account. For a Gemini API key (`GEMINI_API_KEY`) or Google Cloud credentials (`AGY_ADC_AUTH=true`), set the variables in the environment that starts your MCP client, then run `python3 server.py stop` so that the broker restarts with them.
+- **Rules, skills, plugins, MCP servers and custom agents** are managed by `agy`. Check `agy_skills` and `agy_agents` with an absolute `workdir` or a registered `project_id`. [Discovery](tools.md#discovering-a-folder) leaves the project list unchanged.
+- **Sign-in method.** The CLI manages sign-in for your OS account. For a Gemini API key (`GEMINI_API_KEY`) or Google Cloud credentials (`AGY_ADC_AUTH=true`), [stop the broker first](#before-changing-settings). Set the variables in the environment that launches the clients and broker. Keep credentials out of TOML and tool arguments. The first process to start the broker supplies its environment, so check [sign-in evidence](troubleshooting.md#run-the-doctor-first) from that environment and from your client.

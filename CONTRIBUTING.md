@@ -9,7 +9,9 @@ python3 scripts/run_tests.py
 python3 -m compileall -q antigravity_local_mcp tests scripts server.py
 ```
 
-Both must pass. CI runs them on all three platforms with Python 3.11 and 3.14, together with the official MCP SDK check and the package build check. Live tests against a real Antigravity account are described in [docs/development.md](docs/development.md); they spend quota and are never run in CI.
+Both must pass. CI runs them on all three platforms with Python 3.11 and 3.14, together with the [official MCP SDK check](docs/development.md#the-official-mcp-sdk-check) and [archive, installed wheel, source ZIP and upgrade checks](docs/development.md#release-check). [Live checks](docs/development.md#live-checks-with-a-real-agy) spend Antigravity quota and never run in CI.
+
+When adding or removing a runtime module, keep `py-modules` in `pyproject.toml` and the file list in `MANIFEST.in` in sync. Keep tests out of both the wheel and the source distribution. Maintainers should follow the [release checklist](docs/development.md#release-checklist) for the separate tag-push checks before publication.
 
 ## Where to make a change
 
@@ -24,6 +26,7 @@ Both must pass. CI runs them on all three platforms with Python 3.11 and 3.14, t
 | Worktrees and diffs | `worktrees.py` | `test_worktrees.py` |
 | The broker, local transport, Windows pipes | `broker.py`, `ipc.py`, `platforms.py`, `windows.py` | `test_broker.py`, `test_pipe_control.py`, `test_windows_pipes.py` |
 | The MCP side | `mcp.py` | `test_wire.py`, `scripts/sdk_check.py` |
+| Packaging, upgrades or release checks | `pyproject.toml`, `MANIFEST.in`, `scripts/release_*.py`, `scripts/upgrade_check.py`, `.github/workflows/tests.yml` | `test_scripts.py`, `test_operator.py`, `test_release_smoke.py`, `test_release_gate.py` |
 | Documentation | `README.md`, `docs/`, `examples/` | Check links and examples by hand |
 
 Two rules keep the tests trustworthy:

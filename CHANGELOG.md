@@ -2,6 +2,56 @@
 
 All notable changes to this project are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
+## 0.2.0 (Unreleased)
+
+The bridge preserves the 23 tool names, selector defaults, all four MCP revisions, request and operation aliases, the version 1 result envelope and the existing safety defaults.
+
+### Upgrading from 0.1.2
+
+**Before [upgrading](docs/installation.md#updating), quit the clients, stop the broker with its original configuration and back up the entire private state directory.** The first broker startup migrates SQLite from schema 3 to 6 transactionally. Older brokers reject the new schema. To downgrade, restore the matching backup, configuration and bridge while stopped.
+
+The migration preserves registrations, historical IDs and project aliases. Schema 4 prevents older brokers from treating queued private artifact content as stderr. Schema 5 links receipts to tasks and tracks pending cleanup. Schema 6 [indexes workspace claims, recovery states and ACP model offers](docs/architecture.md#indexed-task-lookups) without changing task revisions.
+
+### Continuing a task
+
+- Enforced the `agy` 1.5.0 minimum for both engines and refreshed cached probes on executable replacement. **Headless follow-ups now require stable 1.5.20 or newer.** On older, prerelease or unrecognized CLI versions, `agy_send` returns `unsafe_headless_continuation` before sending the prompt. Ordinary local headless resume reports `native_identity_verified: false`.
+- Added optional [`timeout_seconds`](docs/usage.md#headless-print-deadlines) to headless `agy_send`. As on `agy_start`, an integer of at least 1 sets the native `--print-timeout` for that turn only. Omission passes no flag. ACP rejects the option before dispatch.
+- Fixed [history replay](docs/tools.md#native-identity-and-history-replay) for later turns on both engines. `reconciliation.history` reports whether the reply matched. Ambiguous or unverifiable history stays in the journal. Restored text leaves unknown outcomes unknown.
+- Distinguished [lost broker replies](docs/tools.md#lost-broker-replies) after a possible mutation from pre-send failures on Unix sockets and Windows pipes. Check `error.uncertain`, `error.ids` and `error.next_steps`. Repeat keyed operations only with the original key and identical arguments.
+- Added [ACP settings checks and per-field receipts](docs/tools.md#acp-settings). A later refusal can leave earlier changes in effect. Inspect `error.settings_receipt` and explicitly confirm the intended mode when `agy_get` shows `mode_confirmation_required`.
+- Changed [replay after forget](docs/tools.md#forgetting-a-task). Earlier keys bound to the task, including starts, settings and closes, now return only `task_id` and `forgotten: true` in the success envelope. Private file cleanup retries across restarts and preserves shared artifacts. On Windows the broker now uses creation time consistently when checking file identity before deletion.
+
+### Cleanup and evidence
+
+- Added process-tree cleanup checks to `agy_close`, idle and LRU eviction, and `server.py stop`. Unconfirmed cleanup can retain a live-session slot and a `cleanup` claim alongside `recovery`. The separate Boolean `process.cleanup_pending` flags pending cleanup. Recovery never signals a previous broker's PIDs.
+- On Windows the broker checks that retained process handles signal exit even when the job reports zero active processes. Gaps in job membership evidence can leave cleanup pending. On macOS the broker retries transient permission errors while checking for group exit within the existing deadline.
+- Added an optional [`shutdown` receipt](docs/tools.md#session-controls) to live `close` and `archive` calls. It reports local cleanup separately from native acknowledgement. `forget` returns a minimal result.
+- Preserved valid stop reasons despite null ACP options or malformed optional usage. Invalid essential results normally leave the task `failed` with an `unknown` turn outcome and incomplete evidence.
+- Queued private artifact writes durably for retry across restarts. For ACP updates buffered with the final reply, the broker attempts the writes after committing the turn. Turn results remain readable with `evidence_pending: true`. Only reads of unavailable queued artifacts return retryable `state_conflict` during publication.
+- Retained [worktree cleanup](docs/tools.md#worktree-cleanup) receipts until SQLite acknowledges the original checkout. Recovery never repeats destructive Git commands automatically.
+- Added `engine` and [diff coverage](docs/tools.md#diff-coverage) to `agy_diff` while keeping legacy `source` values. Outside Git the result identifies paths missing edit hunks. Only `coverage.verified_empty: true` confirms an empty Git comparison.
+
+### Client and tool behavior
+
+- Added [incoming JSON-RPC batches](docs/tools.md#stdio-batches) on stdio only for negotiated MCP `2025-03-26`. Notifications remain silent and March tool results keep their text envelope.
+- Fixed [human review](docs/tools.md#human-review) when a client advertises forms but cannot show one. `human_review_required` includes the quoted terminal command for the active installation and configuration. Declining, cancelling or timing out returns `answered: false`. Both paths leave the request pending.
+- Separated [journal, task and pending request pagination](docs/tools.md#events) in `agy_events`. Older waiting tasks can appear in the queue beyond the first 50 snapshots. `event_task_ids` identifies affected tasks even in `outcome` view.
+- Separated [bridge and CLI versions, installation readiness and sign-in evidence](docs/tools.md#reading-status-and-doctor). An inconclusive sign-in check now gives a `sign_in_unknown` finding and exit status 1 from `doctor`.
+- Aligned [published input schemas](docs/tools.md#annotations-and-input-schemas) with runtime checks for selectors, actions, keys, views and paging. Invalid engine combinations such as a headless start with images now fail before registration or checkout creation. Matching alias pairs still work.
+- Strengthened all 23 output schemas to require data for a matching success, including minimal receipts after forget. The version 1 text and structured results, error fields and tool annotations remain compatible.
+- Fixed [folder discovery](docs/tools.md#discovering-a-folder) so `agy_agents`, `agy_skills` and the `list` action of `agy_sessions` leave project registrations and aliases unchanged. Selecting or creating a project, starting a task or importing a session by path still registers the folder.
+- Clarified [tool selection](docs/usage.md#choosing-a-tool) in the catalog and MCP initialization instructions. The [subagent warning](docs/usage.md#background-work-and-native-subagents) now directs callers to check the parent session's pending requests after the forwarding change in `agy` 1.5.16.
+- Removed per-task rereads from global event polls. Folder and Git checks now use indexed claims and active reservations, including background work after a turn ends.
+- Added [block verification for repeated artifact reads](docs/architecture.md#artifact-verification) after a full SHA-256 check. [UTF-8 and base64 character offsets](docs/tools.md#artifact-pages) remain unchanged. The [offline storage benchmark](docs/development.md#storage-benchmark) compares query counts, stream bytes and journal recovery with v0.1.2.
+
+### Packaging and validation
+
+- Restricted the wheel and source distribution to explicit file lists. Both exclude tests. [Release checks](docs/development.md#release-check) now exercise the installed command, source ZIP and a disposable upgrade from v0.1.2 over stdio on all four MCP revisions.
+- Pinned the `v0.1.2` (`83c901e`) wire, routing, and 23-tool catalog baseline in `tests/fixtures/audit_baseline/`.
+- Added the three `repair_contract` suites (cleanup, delivery, in-process lifecycle fault injection), stdio catalog checks, and blind catalog trial helpers (`tests/catalog_trial.py`, `tests/catalog_invocations.py`).
+- Added catalog capture across four MCP revisions. In the [local comparison](docs/development.md#comparing-tool-choices) using MCP revision `2025-11-25`, both catalogs matched all 34 expected first choices with zero mutating choices on reads. All 34 simulated calls per catalog returned `ok: true`.
+- All six [branch checks](docs/development.md#validation-status) passed with simulated `agy`. [Tag-push readiness](docs/development.md#release-checklist), a signed-in CLI check and a matching Glama inspection are still pending.
+
 ## 0.1.2 — audit fixes
 
 ### Fixed

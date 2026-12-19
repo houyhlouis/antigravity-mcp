@@ -6,24 +6,24 @@ The [README](../README.md#installation) has the short version. This page covers 
 
 ## The one rule
 
-Antigravity MCP starts `agy` as the OS account that runs your MCP client, and `agy` uses the sign-in cached for that account. So:
+Antigravity MCP starts `agy` under the OS account that runs the broker. The CLI uses that account's sign-in or its [configured environment](configuration.md#antigravitys-own-settings).
 
 - Install Antigravity CLI and sign in **on the same computer** that runs the MCP client.
 - Sign in **as the same OS account** (not as root, not as another user).
 - If the MCP client runs inside WSL, a container or over SSH, install and sign in to `agy` there.
 
-Check it in a terminal as that account:
+From the source folder, check the installation as that account in the same environment.
 
 ```bash
 agy --version
 python3 server.py doctor
 ```
 
-`doctor` includes a sign-in check: it asks `agy` for the current default model (`agy -p /model`), which needs a valid sign-in but starts no agent turn and uses no quota.
+`doctor` requests the default model with `agy -p /model`. This starts no agent turn and spends no quota. Check [installation readiness and sign-in](troubleshooting.md#run-the-doctor-first) separately.
 
 ## Other MCP clients
 
-Any MCP client that starts a local stdio server works. The command is always:
+For a local stdio client using the source folder, give it the full path to `server.py`.
 
 ```text
 python3 /absolute/path/to/antigravity-mcp/server.py serve
@@ -38,7 +38,7 @@ python3 /absolute/path/to/antigravity-mcp/server.py serve
 | Codex CLI | `codex mcp add antigravity -- python3 /absolute/path/to/antigravity-mcp/server.py serve` |
 | Other clients | Their MCP configuration file, with the same command and arguments |
 
-Desktop applications often start servers without your shell's `PATH`. If `doctor` cannot find `agy` from the client, set `agy_binary` to the absolute path in the [settings file](configuration.md).
+Desktop applications often start servers without your shell's `PATH`. If `doctor` cannot find `agy` in that environment, follow the [configuration steps](configuration.md#before-changing-settings) to set `agy_binary` to its absolute path.
 
 ## Windows notes
 
@@ -67,46 +67,64 @@ Treat WSL as a separate Linux computer. If Claude Code runs in WSL, install Pyth
 
 ## Installing as a Python package (optional)
 
-Nothing has to be installed: `server.py` runs straight from the folder. If you prefer a command:
+`server.py` runs directly from the source folder. For the optional console command, activate your chosen Python environment. Run these commands in a fresh source extraction or a clean clone. Setuptools can reuse stale files from `build/` or `*.egg-info/` in a previously built tree.
 
 ```bash
 python3 -m pip install .
 antigravity-local-mcp --version
+antigravity-local-mcp doctor --json
 ```
 
-Then use `antigravity-local-mcp serve` instead of `python3 server.py serve` in your client configuration. The package is not published on PyPI.
+For this candidate, both `--version` and the diagnostic field `bridge_version` should show `0.2.0`. Check `agy_version` separately. With a custom configuration, run `antigravity-local-mcp --config /path/to/config.toml doctor --json`.
+
+Use `antigravity-local-mcp serve` in your client configuration. Give desktop clients the absolute path to the installed command. You can also use `python3 -m antigravity_local_mcp serve` with the Python environment where you installed the package. The package is not published on PyPI.
 
 ## Running the broker by hand
 
-You normally never start the broker yourself; the first tool call does. For diagnosis:
+The first tool call starts the broker if needed. These examples run from the source folder. For an installed package, replace `python3 server.py` with `antigravity-local-mcp`.
 
 | Command | What it does |
 |---|---|
 | `python3 server.py start` | Starts the broker if it is not running |
-| `python3 server.py status` | Shows the broker, `agy`, live sessions and pending requests (JSON) |
-| `python3 server.py stop` | Closes all sessions cleanly and stops the broker |
-| `python3 server.py doctor` | Checks the installation without starting anything (`--json` for machine-readable output); its sign-in check uses no quota |
-| `python3 server.py review REQUEST_ID` | Shows a pending approval or question in your terminal and lets you answer it |
-| `python3 server.py call TOOL --args '{...}'` | Calls one tool from the command line (`--args -` reads JSON from stdin) |
+| `python3 server.py status` | Starts the broker if needed and runs `agy_status`. Shows the broker, `agy`, live sessions and a page of pending request summaries in JSON |
+| `python3 server.py stop` | Asks the broker to close sessions and waits for it to exit. Check [interrupted tasks](troubleshooting.md#after-a-restart) before resuming work |
+| `python3 server.py doctor --json` | Checks the installation, state and selected endpoint without starting a broker. Omit `--json` for plain text |
+| `python3 server.py review REQUEST_ID` | Shows a [pending request](troubleshooting.md#pending-questions-and-approvals) for your decision in an interactive terminal. Use its `request_id` from `agy_requests` |
+| `python3 server.py call agy_list --args '{}'` | Calls one tool from the command line (`--args -` reads JSON from stdin) |
 
-All commands accept `--config PATH` before the command name.
+If you use `--config PATH` with `serve`, pass the same absolute path before every subcommand.
 
 ## Updating
 
-```bash
-cd antigravity-mcp
-python3 server.py stop
-git pull
-python3 server.py --version
-```
+Use this order for a bridge upgrade or a change to the configuration or launch environment. Changing `state_dir` selects a different socket or pipe. It does not move the database or stop the previous broker.
 
-Stop the broker **before** updating, so that the old broker never loads files from the new version. Then restart your MCP client. Tasks that were working when you stopped are marked `interrupted`; continue them with `agy_send`.
+1. **Record the current endpoint.** Run `doctor --json` with the current installation and settings. Note `state_dir`, `endpoint`, `database_schema` and the running broker's `pid`, if present. Finish active work, check `agy_requests` and [reconcile uncertain tasks](usage.md#recovery). Quit all MCP clients and stdio adapters so they cannot restart the broker.
+2. **Stop with the original configuration before editing anything.** Use the appropriate command below. For a running broker, verify `stopped: true` and the expected `pid`. If you see `stopped: false`, check the original endpoint with `doctor --json`. A different endpoint may have no broker while the original one is still running.
+3. **Back up the entire stopped state directory.** Preserve owner-only access. Include `state.sqlite3`, any `state.sqlite3-wal`, `state.sqlite3-shm` or `state.sqlite3-journal` sidecars, artifacts, logs, schemas and private worktree receipts. Save the original configuration separately. Keep clients closed and avoid `status` and tool calls during backup.
+4. **Apply the update.** Update the checkout (for example, `git pull` in a clean clone) or replace the extracted source. For a package installation, run `python3 -m pip install --upgrade .` from a fresh copy of the target source in the same Python environment. Apply any intended configuration changes.
+5. **Check the new settings before the first tool call.** Run `doctor --json` in the intended environment and verify `state_dir` and `endpoint`. A new state directory can show `database_schema: null`. If you expected existing tasks, check the path before proceeding. Restart every MCP client and stdio adapter.
+6. **Verify the running broker.** Call `agy_status` from each client and compare `broker.pid` and `broker.fingerprint`. Run `doctor --json` again. Verify the same broker, the intended `bridge_version` and `agy_version`, and `database_schema` matching `schema_version` (currently 6). Check `installation_ready`, `signed_in` and any findings.
+
+For step 2, use the original interpreter or console command and the original settings file. These examples work from any directory once you substitute your own absolute paths. Omit `--config` and its path if you used the defaults.
+
+| Installation | Example for macOS or Linux |
+|---|---|
+| Source | `'/path/to/python3' '/path/to/antigravity-mcp/server.py' --config '/path/to/config.toml' stop` |
+| Installed package | `'/path/to/venv/bin/antigravity-local-mcp' --config '/path/to/config.toml' stop` |
+
+In Windows PowerShell, use the call operator for quoted executables, for example `& 'C:\Tools\Python\python.exe' 'C:\Tools\antigravity-mcp\server.py' --config 'C:\Private\config.toml' stop`. For an installed package use the environment's `Scripts\antigravity-local-mcp.exe`.
+
+For diagnostics or terminal review with the same installation and configuration, replace the final `stop` with `doctor --json` or `review REQUEST_ID`. Use the [pending request ID](troubleshooting.md#pending-questions-and-approvals) for review.
+
+On the first broker startup, 0.2.0 [upgrades older databases transactionally](architecture.md#retention-and-upgrades), including schema 3 from 0.1.2. It preserves registrations, historical IDs and project aliases. The schema 6 migration processes all saved tasks in batches to build indexes. Review the [changes to continuation and error handling](../CHANGELOG.md#continuing-a-task) before resuming work. [Forgetting a task](troubleshooting.md#files-and-logs) changes what earlier operation keys return.
+
+**To downgrade**, stop all clients and the current broker using its current configuration. Save the current stopped state separately. Restore the older bridge, its configuration and the **matching complete stopped-state backup** together. Older brokers reject newer schemas. Check Git branches and worktrees separately because restoring broker state leaves the repositories unchanged.
 
 ## Uninstalling
 
-1. `python3 server.py stop`
+1. Finish work, quit all clients and [stop the broker with its original settings](#updating).
 2. Remove the server from your client, for example `claude mcp remove antigravity --scope user`.
-3. Delete the `antigravity-mcp` folder.
-4. Optionally delete the state folder: `~/.local/state/antigravity-mcp` (macOS/Linux) or `%LOCALAPPDATA%\AntigravityMCP` (Windows), and the settings file if you created one.
+3. For a package installation, run `python3 -m pip uninstall antigravity-local-mcp` in its environment. Remove the source folder if you no longer need it.
+4. If you no longer need the tasks, artifacts or managed worktree receipts, you may also remove the private `state_dir` identified by `doctor` and your settings file.
 
 Antigravity's conversations remain in Antigravity's own history.
