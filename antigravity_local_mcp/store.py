@@ -17,7 +17,9 @@ from .errors import BridgeError
 from .path_identity import identity_keys, path_key, same_path
 from .security import has_redaction, json_text, preview, private_dir, private_file, public_result
 
-SCHEMA_VERSION = 3
+# Version 4 adds private artifact payloads to pending_io. Older brokers treat
+# every non-schema row as stderr and must not open a database with these rows.
+SCHEMA_VERSION = 4
 APPLICATION_ID = 0x41474D43
 DDL = (
     "CREATE TABLE projects(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, data TEXT NOT NULL)",
@@ -92,7 +94,7 @@ class Store:
                         PRIMARY KEY(task,turn,kind))""")
                     self.db.execute("""CREATE TABLE IF NOT EXISTS project_aliases(
                         alias TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE)""")
-                    if version and sys.platform in ("win32", "darwin"):
+                    if 0 < version < 3 and sys.platform in ("win32", "darwin"):
                         seen = set()
                         for project in self.rows("SELECT data FROM projects"):
                             keys = set(identity_keys(project["path"]))
@@ -105,6 +107,7 @@ class Store:
                             except BridgeError as exc:
                                 if exc.code != "state_conflict":
                                     raise
+                    self.db.execute("CREATE INDEX IF NOT EXISTS pending_io_due ON pending_io(retry_after)")
                     self.db.execute(f"PRAGMA application_id={APPLICATION_ID}")
                     self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         except sqlite3.DatabaseError as exc:
@@ -119,11 +122,10 @@ class Store:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
+            self.db.commit()
         except BaseException:
             self.db.rollback()
             raise
-        else:
-            self.db.commit()
 
     def close(self):
         self.db.close()
@@ -241,6 +243,23 @@ class Store:
         return None
 
     def save_turn(self, task_id, turn):
+        # A live ACP journal can save the same object again after a retry has
+        # already updated the stored turn. Consult its own turn's queue only.
+        if turn.get("evidence_pending"):
+            if turn["ended_at"] is not None:
+                # An active print-mode run holds its writes until the same
+                # transaction that commits termination or broker recovery.
+                self.db.execute("""UPDATE pending_io SET retry_after=0
+                    WHERE task=? AND turn=? AND kind GLOB 'artifact:*' AND retry_after IS NULL""",
+                    (task_id, turn["turn_id"]))
+            if self.db.execute("""SELECT 1 FROM pending_io
+                    WHERE task=? AND turn=? AND kind GLOB 'artifact:*' LIMIT 1""",
+                    (task_id, turn["turn_id"])).fetchone():
+                turn["evidence_complete"] = False
+            else:
+                turn.pop("evidence_pending")
+                turn["evidence_complete"] = (turn["ended_at"] is not None and turn["status"] != "unknown"
+                                             and not turn["evidence_lost"])
         if has_redaction({k: v for k, v in turn.items() if k != "structured_output"}):
             turn["redacted"] = True
         number = int(turn["turn_id"].removeprefix("turn-"))
@@ -309,12 +328,30 @@ class Store:
     def finish(self, key, status, result):
         self.db.execute("UPDATE operations SET status=?,result=? WHERE id=?", (status, json_text(result), key))
 
+    @staticmethod
+    def artifact_info(data):
+        digest = hashlib.sha256(data).hexdigest()
+        return {"artifact_id": digest, "sha256": digest, "size_bytes": len(data)}
+
+    def stage_artifact(self, task_id, turn_id, content, *, after_exit=False):
+        """Reserve exact text and its owner in the same commit as the referencing evidence."""
+        info = self.artifact_info(content.encode("utf-8"))
+        digest = info["artifact_id"]
+        with self.atomic():
+            self.db.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?)", (task_id, digest))
+            self.db.execute("INSERT OR IGNORE INTO pending_io(task,turn,kind,value,retry_after) VALUES(?,?,?,?,?)",
+                            (task_id, turn_id or "", "artifact:" + digest, content, None if after_exit else 0))
+        return info
+
     def artifact(self, task_id, content, *, project_id=None):
         data = content if isinstance(content, bytes) else content.encode("utf-8")
-        digest = hashlib.sha256(data).hexdigest()
+        info = self.artifact_info(data)
+        digest = info["artifact_id"]
         path = self.directory / "artifacts" / digest
         if path.exists():
-            os.close(private_file(path, os.O_RDONLY))
+            with os.fdopen(private_file(path, os.O_RDONLY), "rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise BridgeError("state_invalid", "Stored artifact does not match its SHA-256")
         else:
             fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".artifact-")
             try:
@@ -327,7 +364,7 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?)", (task_id, digest))
         if project_id is not None:
             self.db.execute("INSERT OR IGNORE INTO project_artifacts VALUES(?,?)", (project_id, digest))
-        return {"artifact_id": digest, "sha256": digest, "size_bytes": len(data)}
+        return info
 
     def artifact_path(self, task_id, digest):
         own = self.db.execute("SELECT 1 FROM artifacts WHERE task=? AND digest=?", (task_id, digest)).fetchone()
@@ -337,7 +374,12 @@ class Store:
                                task["project_id"], digest)
             if not shared or shared[0].get("checkout_id") != (task.get("worktree") or {}).get("checkout_id"):
                 raise BridgeError("not_found", "Unknown artifact for this task")
-        return self.directory / "artifacts" / digest
+        path = self.directory / "artifacts" / digest
+        if not path.exists() and self.db.execute("SELECT 1 FROM pending_io WHERE task=? AND kind=?",
+                                                  (task_id, "artifact:" + digest)).fetchone():
+            raise BridgeError("state_conflict", "The artifact write is pending. Retry after broker maintenance.",
+                              retryable=True)
+        return path
 
     @staticmethod
     def artifact_page(stream, digest, offset, limit):
@@ -350,9 +392,11 @@ class Store:
                 "total_chars": len(text), "next_offset": end if end < len(text) else None}
 
     def forget(self, task_id):
-        self.db.execute("DELETE FROM pending_io WHERE task=? AND kind='stderr'", (task_id,))
-        digests = [r[0] for r in self.db.execute("SELECT digest FROM artifacts WHERE task=?", (task_id,))]
-        self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        with self.atomic():
+            self.db.execute("DELETE FROM pending_io WHERE task=? AND (kind='stderr' OR kind GLOB 'artifact:*')",
+                            (task_id,))
+            digests = [r[0] for r in self.db.execute("SELECT digest FROM artifacts WHERE task=?", (task_id,))]
+            self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
         self.prune_artifacts(digests)
 
     def prune_artifacts(self, digests):

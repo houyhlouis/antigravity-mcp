@@ -9,7 +9,6 @@ import functools
 import json
 import os
 import stat
-import subprocess
 import sys
 import threading
 import time
@@ -17,6 +16,7 @@ from contextlib import contextmanager
 from ctypes import wintypes as w
 from pathlib import Path
 from .path_identity import path_key
+from .windows_jobs import (ProcessJob, bind_jobs, taskkill_argv, terminate_popen_tree)
 
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 READ_CONTROL = 0x00020000
@@ -246,9 +246,7 @@ class API:
         self.advapi = ctypes.WinDLL("advapi32", use_last_error=True)
         ptr = ctypes.c_void_p
         self.bind(self.kernel, "CloseHandle", [w.HANDLE], w.BOOL)
-        self.bind(self.kernel, "CreateJobObjectW", [ptr, w.LPCWSTR], w.HANDLE)
-        self.bind(self.kernel, "AssignProcessToJobObject", [w.HANDLE, w.HANDLE], w.BOOL)
-        self.bind(self.kernel, "TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL)
+        bind_jobs(self.kernel, self.bind)
         self.bind(self.kernel, "LocalFree", [ptr], ptr)
         self.bind(self.kernel, "GetCurrentProcess", [], w.HANDLE)
         self.bind(self.kernel, "OpenProcess", [w.DWORD, w.BOOL, w.DWORD], w.HANDLE)
@@ -369,57 +367,6 @@ def api():
     return API()
 
 
-class ProcessJob:
-    """An unnamed job owned by the bridge, assigned using the child's creation handle."""
-
-    def __init__(self, kernel, handle):
-        self.kernel = kernel
-        self.handle = handle
-
-    @classmethod
-    def assign(cls, process):
-        if sys.platform != "win32":
-            raise OSError("Win32 jobs require Windows")
-        # subprocess.Popen owns this handle. Never reopen a possibly recycled PID.
-        root = getattr(process, "_handle", None)
-        if root is None:
-            return None
-        try:
-            kernel = api().kernel
-            handle = kernel.CreateJobObjectW(None, None)
-        except OSError:
-            return None
-        if not handle:
-            return None
-        try:
-            if kernel.AssignProcessToJobObject(handle, int(root)):
-                job = cls(kernel, handle)
-                handle = None  # Ownership passes to the session.
-                return job
-        except OSError:
-            pass
-        finally:
-            if handle:
-                kernel.CloseHandle(handle)
-        return None
-
-    def kill(self):
-        try:
-            return bool(self.handle and self.kernel.TerminateJobObject(self.handle, 1))
-        except OSError:
-            return False
-
-    def close(self):
-        if self.handle:
-            self.kernel.CloseHandle(self.handle)
-            self.handle = None
-
-
-def taskkill_argv(pid):
-    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    return [str(system / "taskkill.exe"), "/T", "/F", "/PID", str(pid)]
-
-
 def read_available(fd):
     """Return bytes, EOF, or None when a Windows child pipe would block."""
     if sys.platform != "win32":
@@ -433,26 +380,6 @@ def read_available(fd):
             return b""
         raise
     return os.read(fd, min(32768, available)) if available else None
-
-
-def terminate_popen_tree(process, job):
-    """Synchronous counterpart of platforms.terminate_tree for Popen children."""
-    if sys.platform != "win32":
-        raise OSError("Win32 tree termination requires Windows")
-    if job is not None and job.kill():
-        return
-    if process.poll() is not None:
-        return
-    try:
-        subprocess.run(taskkill_argv(process.pid), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    if process.poll() is None:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
 
 
 @functools.lru_cache(maxsize=1)

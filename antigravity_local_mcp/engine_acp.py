@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from . import __version__, authority, lifecycle as life
 from .acp import Peer
 from .agy_cli import agy_argv, compatibility, resolve_agy
-from .contract import ACP_VERSION, CLIENT_CAPABILITIES, session_capabilities
+from .contract import ACP_VERSION, CLIENT_CAPABILITIES, object_field, session_capabilities
 from .errors import BridgeError
 from .path_identity import same_object
 from .process_identity import start_identity
@@ -16,9 +16,18 @@ from .security import preview
 from .security import json_text
 from .store import transactional
 
+CLOSE_TIMEOUT = 5
+
 
 def optional(feature):
     return BridgeError("optional_capability_unavailable", f"{feature} is unavailable")
+
+
+def choices(section, field, key):
+    entries = section.get(field)
+    if not isinstance(entries, list):
+        return []
+    return [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get(key), str) and entry[key]]
 
 
 async def initialize(peer):
@@ -26,9 +35,13 @@ async def initialize(peer):
                                  "clientInfo": {"name": "antigravity-mcp", "version": __version__}})
     if type(init.get("protocolVersion")) is not int or init["protocolVersion"] != ACP_VERSION:
         raise BridgeError("agy_unsupported", "Antigravity must support ACP protocol version 1")
-    if init.get("agentInfo", {}).get("version") and compatibility(init["agentInfo"]["version"])["status"] == "unsupported":
+    version = object_field(init, "agentInfo").get("version")
+    if version and compatibility(version)["status"] == "unsupported":
         raise BridgeError("agy_unsupported", "Antigravity 1.5.0 or later is required")
-    return init.get("agentCapabilities", {})
+    capabilities = object_field(init, "agentCapabilities")
+    if "promptCapabilities" in capabilities:
+        capabilities["promptCapabilities"] = object_field(capabilities, "promptCapabilities")
+    return capabilities
 
 
 @asynccontextmanager
@@ -109,12 +122,14 @@ async def session_entries(peer, cwd):
 class Session:
     def __init__(self, task, service):
         self.task, self.service, self.store = task, service, service.store
-        self.journal = Journal(task, self.store, service.wake, service.workspaces.observe_claims)
+        self.journal = Journal(task, self.store, service.wake, service.workspaces.observe_claims, files=service.files)
         self.peer = Peer(self.message, self.exited, self.warning, self.log_warning)
         self.pending = {}
         self.outstanding = 0
         self.usage = {}
         self.closing = False
+        self.close_reason = None
+        self.native_close = "not_requested"
         self.interrupt_timer = None
         self.early = []
 
@@ -140,11 +155,23 @@ class Session:
         if self.service.config.disable_telemetry:
             argv.append("--disable-telemetry")
         log = self.store.directory / "logs" / (t["task_id"] + ".stderr.log")
-        pid = await self.peer.start(argv, t["workdir"], log)
-        t["process"] = {"pid": pid, "alive": True, "started_at": time.time(), "exit_code": None,
-                        "start_identity": start_identity(pid)}
-        journal.emit("process_started", {"pid": pid, "start_identity": t["process"]["start_identity"]}, "system")
-        journal.save()
+        try:
+            await self.peer.start(argv, t["workdir"], log)
+        finally:
+            # A failed startup can itself leave an owned process needing cleanup.
+            if self.peer.process:
+                process = self.peer.process
+                t["process"] = {"pid": process.pid, "alive": True, "started_at": time.time(),
+                                "exit_code": None, "start_identity": start_identity(process.pid),
+                                "cleanup_method": self.peer.cleanup_method}
+                if self.peer.cleanup_method in ("windows_job", "taskkill"):
+                    t["_cleanup_started_ns"] = time.monotonic_ns()
+                if self.peer.cleanup_method == "windows_job":
+                    t["_process_job"] = self.peer.job_name
+                journal.emit("process_started", {"pid": process.pid, "start_identity": t["process"]["start_identity"]}, "system")
+                if process.returncode is not None:
+                    self.record_exit(process.returncode)
+                journal.save()
         t["capabilities"] = await initialize(self.peer)
         check_capabilities(t["capabilities"], args or {})
         params = {"cwd": t["workdir"], "mcpServers": []}
@@ -168,13 +195,15 @@ class Session:
         if not isinstance(sid, str) or not sid or (expected_id and sid != expected_id):
             raise BridgeError("native_rejected", "Antigravity returned an invalid session ID")
         t["session_id"] = sid
-        t["available_modes"] = result.get("modes", {}).get("availableModes", [])
-        t["available_models"] = result.get("models", {}).get("availableModels", [])
-        t["mode"] = result.get("modes", {}).get("currentModeId")
-        t["model"] = result.get("models", {}).get("currentModelId")
+        modes, models = object_field(result, "modes"), object_field(result, "models")
+        t["available_modes"] = choices(modes, "availableModes", "id")
+        t["available_models"] = choices(models, "availableModels", "modelId")
+        mode, model = modes.get("currentModeId"), models.get("currentModelId")
+        t["mode"] = mode if isinstance(mode, str) else None
+        t["model"] = model if isinstance(model, str) else None
         t["effort"] = None
-        options(t, result.get("configOptions", []))
-        t["tier"] = result.get("_meta", {}).get("antigravity", {}).get("tier")
+        options(t, result.get("configOptions"))
+        t["tier"] = object_field(object_field(result, "_meta"), "antigravity").get("tier")
         t["session_open"] = True
         journal.emit("session_ready", {"session_id": sid}, "system")
         for msg in self.early:
@@ -196,7 +225,7 @@ class Session:
         t, j = self.task, self.journal
         method, params = msg["method"], msg.get("params", {})
         if "id" not in msg:
-            if self.closing:
+            if self.closing or t["process"].get("cleanup_pending"):
                 return
             if method == "session/update":
                 if not t["session_id"] and len(self.early) < 64:
@@ -215,7 +244,7 @@ class Session:
             error = (-32602, "Only form elicitation is supported")
         elif not t["session_id"] or params.get("sessionId") != t["session_id"]:
             error = (-32602, "Unknown session")
-        elif self.closing or t["status"] == "interrupting":
+        elif self.closing or t["process"].get("cleanup_pending") or t["status"] == "interrupting":
             self.peer.write({"id": key, "result": self.cancel_answer(method == "session/request_permission")})
             return
         else:
@@ -312,6 +341,10 @@ class Session:
     def prompt(self, args, content):
         t, j = self.task, self.journal
         steer = bool(args.get("steer"))
+        if self.closing or not t["session_open"] or self.peer.process.returncode is not None:
+            raise BridgeError("state_conflict", "The native session is no longer open")
+        if not steer and (self.outstanding or t["turn_status"] == "running"):
+            raise BridgeError("state_conflict", "The previous turn has not settled")
         j.flush()
         j.touch()
         if not steer:
@@ -323,40 +356,46 @@ class Session:
             j.turn["steers"].append({"prompt_preview": preview(args["prompt"], 500), "time": time.time()})
         j.emit("steer" if steer else "turn_started", {"prompt_preview": preview(args["prompt"], 500)})
         j.save()
+        turn_id = t["turn_id"]
         self.outstanding += 1
         try:
             self.peer.begin("session/prompt", {"sessionId": t["session_id"], "prompt": content},
-                            lambda value, error: self.prompt_done(value, error, steer=steer))
+                            lambda value, error: self.prompt_done(value, error, turn_id, steer=steer))
         except BridgeError as exc:
-            self.prompt_done({}, exc, steer=steer, sent=False)
+            self.prompt_done({}, exc, turn_id, steer=steer, sent=False)
             raise
 
     @transactional
-    def prompt_done(self, value, error, *, steer=False, sent=True):
-        self.outstanding = max(0, self.outstanding - 1)
+    def prompt_done(self, value, error, turn_id, *, steer=False, sent=True):
         t, j = self.task, self.journal
+        if not self.outstanding or t["turn_id"] != turn_id:
+            return
+        self.outstanding -= 1
         active = not self.closing and t["status"] not in life.LOST and j.turn and j.turn["ended_at"] is None
         disconnected = value is None and error and error.code == "transport_unavailable" and error.uncertain
-        value = value or {}
+        value = value if isinstance(value, dict) else {}
+        # A malformed reply is not an authoritative rejection of the turn.
+        failure = error if error and not error.extra.get("invalid_result") else None
+        reason = "error" if failure else life.native_reason(value.get("stopReason"))
+        usage = life.usage_values(value.get("usage"))
         if sent and not disconnected:
             j.flush()
-            data = {"stop_reason": value.get("stopReason", "error"), "steer": steer,
-                    "ends_turn": bool(active and self.outstanding == 0)}
+            data = {"stop_reason": reason, "steer": steer, "ends_turn": bool(active and not self.outstanding)}
             if "usage" in value:
-                data["usage"] = value["usage"]
+                data["usage"] = usage
             if error:
                 data["error"] = error.to_dict()
             j.emit("prompt_result", data, "turn")
         if not active:
             return
-        life.add_usage(self.usage, value.get("usage", {}))
+        life.add_usage(self.usage, usage)
         if self.outstanding:
             return
         j.flush()
         if self.interrupt_timer:
             self.interrupt_timer.cancel()
             self.interrupt_timer = None
-        life.finish_turn(t, j.turn, value.get("stopReason", "error"), self.usage, error)
+        life.finish_turn(t, j.turn, reason, self.usage, failure)
         if t["stop_reason"] == "cancelled":
             t["background"]["open_tool_calls"].clear()
         j.touch()
@@ -390,51 +429,141 @@ class Session:
         if self.task["status"] == "interrupting":
             self.journal.emit("warning", {"code": "interrupt_pending", "message": "Still waiting for the cancelled turn"}, "system")
 
+    def record_shutdown(self):
+        """Native acknowledgement and local process ownership are independent."""
+        if not self.peer.process:
+            return None
+        process = self.task["process"]
+        # Publish confirmation together with settlement, never in an earlier save.
+        confirmed = self.peer.cleanup_confirmed and not self.closing
+        receipt = life.shutdown(self.peer.cleanup_method, self.native_close, confirmed=confirmed)
+        process.update(shutdown=receipt, cleanup_pending=not confirmed)
+        if confirmed:
+            self.task.pop("_cleanup_started_ns", None)
+            self.task.pop("_process_job", None)
+        return receipt
+
+    def record_exit(self, code):
+        process = self.task["process"]
+        if code is None:
+            self.journal.emit("warning", {"code": "transport_unavailable",
+                                         "message": "Antigravity stdout closed while the process is alive"}, "system")
+        elif process["exit_code"] is None:
+            self.journal.emit("process_exited", {"exit_code": code}, "system")
+        process.update(alive=code is None, exit_code=code)
+        self.task["session_open"] = False
+
     @transactional
     def exited(self, code):
         t, j = self.task, self.journal
         j.flush()
         active = bool(self.outstanding or t["claims"] or self.pending)
-        if not self.closing:
-            if t["status"] in life.LOST:
-                pass  # Preserve which acknowledgement or turn was lost.
-            elif active or code is None:
+        self.record_exit(code)
+        if self.closing:
+            # close() still needs the result of its native request, and retains the claim.
+            j.save()
+            return
+        if code is not None and self.close_reason is not None:
+            # A previously failed local stop has now observed the root exit.
+            self.finish_close()
+            return
+        if code is not None and not self.peer.cleanup_confirmed:
+            life.lost(t, j.turn, uncertain=True)
+            j.emit("warning", {"code": "transport_unavailable", "shutdown": self.record_shutdown()}, "system")
+        elif t["status"] not in life.LOST:
+            if active or code is None:
                 life.lost(t, j.turn)
             else:
                 life.closed(t)
         for rid in list(self.pending):
             self.resolve(rid, "expired")
-        t["process"].update(alive=code is None, exit_code=code)
-        t["session_open"] = False
-        if code is None:
-            j.emit("warning", {"code": "transport_unavailable", "message": "Antigravity stdout closed while the process is alive"}, "system")
-        else:
-            j.emit("process_exited", {"exit_code": code}, "system")
+        if self.peer.cleanup_confirmed:
+            self.record_shutdown()
         j.save()
-        if code is not None and not self.closing:
+        if code is not None and self.peer.cleanup_confirmed:
             self.service.depart(self)
 
-    async def close(self, reason, *, force=False):
+    @transactional
+    def prepare_close(self, reason, stop_tree):
         t, j = self.task, self.journal
-        stop_tree = force and t["status"] in life.LOST
-        if not force and t["session_open"]:
-            self.require("close")
-        self.closing = True
+        self.close_reason = reason
+        if not stop_tree and t["session_open"] and self.peer.process and self.peer.process.returncode is None:
+            self.native_close = "pending" if "close" in session_capabilities(t["capabilities"]) else "unavailable"
+        self.record_shutdown()
         j.flush()
         if self.interrupt_timer:
             self.interrupt_timer.cancel()
-        if self.outstanding and j.turn and not j.turn["ended_at"]:
-            life.finish_turn(t, j.turn, reason, self.usage)
-            j.emit("turn_completed", {"reason": reason, "status": "interrupted", "stop_reason": reason, "usage": self.usage}, "turn")
+            self.interrupt_timer = None
+        if self.outstanding and j.turn and j.turn["ended_at"] is None:
+            life.interrupt(t)
         j.settle(reason)
+        self.cancel_pending(force=True)
+        j.save()
+
+    @transactional
+    def finish_close(self):
+        t, j = self.task, self.journal
+        reason = self.close_reason
+        # Startup can fail before the peer installed its exit callback.
+        if self.peer.process and self.peer.process.returncode is not None:
+            self.record_exit(self.peer.process.returncode)
+        receipt = self.record_shutdown()
+        if j.turn and j.turn["status"] == "running" and j.turn["ended_at"] is None:
+            if self.native_close != "acknowledged":
+                j.turn["evidence_lost"] = True
+            life.finish_turn(t, j.turn, reason, self.usage)
+            j.emit("turn_completed", {"reason": reason, "status": t["status"], "stop_reason": reason, "usage": self.usage}, "turn")
+        if receipt and not receipt["cleanup_confirmed"]:
+            life.lost(t, j.turn, uncertain=True)
+            j.emit("warning", {"code": "transport_unavailable", "reason": reason, "shutdown": receipt}, "system")
+        else:
+            life.closed(t, preserve_interrupted=t["status"] == "interrupted" and reason == t["stop_reason"] == "broker_stopped")
+            if receipt:
+                j.emit("system", {"reason": reason, "shutdown": receipt}, "system")
+        j.save()
+        if not receipt or receipt["cleanup_confirmed"]:
+            self.service.depart(self)
+        return receipt
+
+    async def close(self, reason, *, force=False):
+        t = self.task
+        if self.close_reason is not None and not t["process"].get("cleanup_pending"):
+            return t["process"].get("shutdown")
+        stop_tree = force and t["status"] in life.LOST
+        self.closing = True
         start = time.monotonic()
         try:
-            if self.peer.process and self.peer.process.returncode is None:
-                self.cancel_pending(force=stop_tree)
-                if not stop_tree and t["session_open"] and "close" in session_capabilities(t["capabilities"]):
-                    await self.peer.request("session/close", {"sessionId": t["session_id"]}, 5)
+            if self.close_reason is None:
+                self.prepare_close(reason, stop_tree)
+                if self.native_close == "pending":
+                    try:
+                        await self.peer.request("session/close", {"sessionId": t["session_id"]}, CLOSE_TIMEOUT)
+                    except BridgeError as exc:
+                        self.native_close = exc.code
+                    except asyncio.CancelledError:
+                        self.native_close = "unacknowledged"
+                        raise
+                    else:
+                        self.native_close = "acknowledged"
+                    self.record_shutdown()
+                    self.journal.save()
         finally:
-            await self.peer.close(max(0.1, 15 - (time.monotonic()-start)), force=stop_tree)
-            life.closed(t, preserve_interrupted=t["stop_reason"] == reason == "broker_stopped")
-            j.save()
-            self.service.depart(self)
+            failure = None
+            try:
+                await self.peer.close(max(0.1, 15 - (time.monotonic()-start)), force=stop_tree)
+            except (BridgeError, OSError) as exc:
+                failure = exc
+            finally:
+                self.closing = False
+                receipt = self.finish_close()
+            if receipt and not receipt["cleanup_confirmed"]:
+                error = failure if isinstance(failure, BridgeError) else BridgeError(
+                    "transport_unavailable", "Could not verify that the owned process tree stopped")
+                error.uncertain = True
+                error.ids["task_id"] = t["task_id"]
+                error.extra["shutdown"] = receipt
+                error.next_steps.append("Retry agy_close with a new operation ID to verify local cleanup.")
+                raise error
+            if failure:
+                raise failure
+        return receipt

@@ -3,6 +3,7 @@ import asyncio
 import time
 
 from . import lifecycle as life
+from .deferred_files import DeferredFiles
 from .security import has_redaction, json_text, preview, redact
 from .store import transactional
 
@@ -10,11 +11,30 @@ CHUNKS = {"agent_message_chunk": "message", "agent_thought_chunk": "thought"}
 WORK = set(CHUNKS) | {"tool_call", "tool_call_update", "plan"}
 
 
+def _options(values, *, groups=False):
+    if not isinstance(values, list):
+        return []
+    result = []
+    for item in values:
+        if not isinstance(item, dict):
+            continue
+        if groups and "options" in item:
+            result.append({**item, "options": _options(item["options"])})
+        elif isinstance(item.get("value"), str):
+            result.append(item)
+    return result
+
+
 def options(task, values):
-    task["config_options"] = values
-    for opt in values:
+    task["config_options"] = []
+    for opt in values if isinstance(values, list) else ():
+        if not isinstance(opt, dict) or not isinstance(opt.get("id"), str):
+            continue
+        if "options" in opt:
+            opt = {**opt, "options": _options(opt["options"], groups=True)}
+        task["config_options"].append(opt)
         field = {"mode": "mode", "thought_level": "effort", "model": "model"}.get(opt.get("id"))
-        if field and "currentValue" in opt:
+        if field and isinstance(opt.get("currentValue"), str):
             # An availableModels ID may name a specific effort of the selected model.
             if field == "model" and str(task.get("model") or "").startswith(str(opt["currentValue"]) + "-"):
                 continue
@@ -39,8 +59,9 @@ def private_tool(tool):
 
 
 class Journal:
-    def __init__(self, task, store, signal, on_claims=None):
+    def __init__(self, task, store, signal, on_claims=None, *, files=None):
         self.task, self.store, self.signal = task, store, signal
+        self.files = files or DeferredFiles(store, signal)
         self.on_claims = on_claims
         self.turn = store.turn(task["task_id"], task["turn_id"]) if task["turn_id"] else None
         self.buffer, self.kind, self.timer = "", None, None
@@ -53,6 +74,23 @@ class Journal:
         self.replay_match = False
         self.replay_user = ""
         self.new_message = True
+        self.retry_scheduled = False
+
+    def artifact(self, content):
+        after_exit = self.task["engine"] == "headless" and self.task["process"]["alive"] and self.turn is not None
+        info = self.store.stage_artifact(self.task["task_id"], self.task["turn_id"], content, after_exit=after_exit)
+        if self.turn:
+            self.turn.update(evidence_complete=False, evidence_pending=True)
+        # Materialize ACP evidence only after the synchronous frame commits.
+        # Headless runs drain this queue immediately after their terminal commit.
+        if self.task["engine"] == "acp" and not self.retry_scheduled:
+            self.retry_scheduled = True
+            asyncio.get_running_loop().call_soon(self.retry_artifacts)
+        return info
+
+    def retry_artifacts(self):
+        self.retry_scheduled = False
+        self.files.retry(task_id=self.task["task_id"])
 
     def origin(self):
         if self.history_mode:
@@ -195,7 +233,7 @@ class Journal:
         self.flush()
         t = self.task
         if kind == "usage_update":
-            t["context"] = {k: u[k] for k in ("used", "size") if k in u}
+            t["context"] = life.usage_values({k: u[k] for k in ("used", "size") if k in u})
         elif kind in ("tool_call", "tool_call_update"):
             self.tool(u)
         elif kind == "config_option_update":
@@ -262,7 +300,7 @@ class Journal:
         if output:
             exact = output if isinstance(output, str) else json_text(output)
             if len(exact.encode()) > 4096:
-                evidence.update(self.store.artifact(t["task_id"], exact))
+                evidence.update(self.artifact(exact))
         if not history and (previous.get("status") != status or evidence):
             self.emit("tool_update", {**public, **evidence})
         finished = status in ("completed", "failed") and previous.get("status") != status
@@ -276,7 +314,7 @@ class Journal:
                 turn["tool_errors"].append({**public, **evidence})
         for item in ([] if private else u.get("content", [])):
             if item.get("type") == "diff" and turn:
-                artifact = self.store.artifact(t["task_id"], json_text(item))
+                artifact = self.artifact(json_text(item))
                 file = {"path": item["path"], "tool_call_id": call_id, **artifact}
                 if file not in turn["files"]:
                     turn["files"].append(file)

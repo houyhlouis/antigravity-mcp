@@ -16,7 +16,7 @@ from .prompts import check_capabilities, check_stored_settings, known_models, pr
 from .workspace_ops import Workspaces, scope
 from .contract import session_capabilities
 from .errors import BridgeError
-from .platforms import process_running
+from .platforms import group_running, process_running
 from .process_identity import previous_process
 from .security import overlaps, preview, private_file, project_path, public_result
 from .tools import SETTINGS, arguments, result as mcp_result, success
@@ -28,6 +28,21 @@ CLOSE_BEFORE_RESUME = "Use agy_close to stop the owned native session before cal
 def compact(t):
     return {k: t[k] for k in ("task_id", "project_id", "engine", "name", "session_id", "status", "turn_id", "turn_status",
                               "activity", "summary", "stop_reason", "session_open", "error", "revision", "redacted") if k in t}
+
+
+def previous_tree_absent(task):
+    """Only observe earlier ownership. Never try to stop a stored PID or job."""
+    process = task["process"]
+    method = process.get("cleanup_method") or process.get("shutdown", {}).get("method")
+    if method == "posix_process_group":
+        with suppress(OSError):
+            return not group_running(process["pid"])
+    if method == "windows_job" and task.get("_process_job"):
+        from .platforms import job_running
+        with suppress(OSError):
+            return not job_running(task["_process_job"])
+    # A strictly lower system-wide monotonic reading proves a Windows reboot.
+    return os.name == "nt" and time.monotonic_ns() < task.get("_cleanup_started_ns", 0)
 
 
 class Service:
@@ -55,11 +70,33 @@ class Service:
     def recover(self):
         with self.store.atomic():
             for t in self.store.rows("SELECT data FROM tasks"):
-                if not t["process"]["alive"] and t["status"] != "starting":
+                process = t["process"]
+                pending = process.get("cleanup_pending", False)
+                launching = (t["engine"] == "headless" and not process["alive"] and not pending
+                             and (t["turn_status"] == "running" or t["status"] in ("running", "interrupting")))
+                if not launching and not pending and not process["alive"] and t["status"] != "starting":
                     continue
                 turn = self.store.turn(t["task_id"], t["turn_id"]) if t["turn_id"] else None
-                life.lost(t, turn)
-                if t["engine"] == "headless" and not previous_process(t, process_running)["alive"]:
+                if launching:
+                    # A pre-PID v3 follow-up could still contain the last run's PID.
+                    process = t["process"] = {"pid": None, "alive": False, "started_at": None, "exit_code": None}
+                    t.pop("before_loss", None)
+                    t.pop("_process_job", None)
+                    t.pop("_cleanup_started_ns", None)
+                unfinished = turn and turn["ended_at"] is None
+                life.lost(t, turn, uncertain=pending and t["status"] != "needs_resume")
+                if launching and unfinished:
+                    self.store.event(t, "turn_completed", "turn", {"status": "unknown", "stop_reason": None,
+                                                                  "usage": turn["usage"]})
+                root_live = previous_process(t, process_running)["alive"]
+                if process["alive"] and not pending:
+                    # Earlier POSIX launches also created a session with the child PID as group ID.
+                    if os.name == "posix" and process["pid"]:
+                        process.setdefault("cleanup_method", "posix_process_group")
+                    # A broker can crash after the root exits but before it reaps the tree.
+                    if process.get("cleanup_method") and (root_live or not previous_tree_absent(t)):
+                        process.update(cleanup_pending=True, shutdown=life.shutdown(process["cleanup_method"]))
+                if t["engine"] == "headless" and not root_live and not process.get("cleanup_pending"):
                     self.files.schema(t)
                 t["process"]["alive"] = False
                 t["pending_requests"] = []
@@ -115,7 +152,8 @@ class Service:
     def live_orphans(self):
         records = self.store.rows("SELECT data FROM tasks WHERE status IN ('needs_resume','uncertain')")
         return [t for t in records if t["task_id"] not in self.sessions
-                and previous_process(t, process_running)["alive"]]
+                and (previous_process(t, process_running)["alive"]
+                     or (t["process"].get("cleanup_pending") and not previous_tree_absent(t)))]
 
     async def reserve(self, t):
         tid = t["task_id"]
@@ -131,13 +169,11 @@ class Service:
                 candidates = sorted(self.sessions.values(), key=lambda s:s.task["last_activity"])
                 victim = next((s for s in candidates if s.task["engine"] == "acp" and not s.task["claims"] and s.task["session_open"]
                                and s.task["task_id"] not in self.reserved and not self.lock(s.task["task_id"]).locked()
-                               and now-s.task["last_activity"] >= 60 and not s.closing
-                               and "close" in session_capabilities(s.task["capabilities"])), None)
+                               and now-s.task["last_activity"] >= 60 and not s.closing), None)
                 if not victim:
                     raise BridgeError("too_many_tasks", "Live session limit reached. Close a task to continue.",
                                       tasks=[compact(s.task) for s in candidates] + [compact(t) for t in orphans])
                 async with self.lock(victim.task["task_id"]):
-                    victim.journal.emit("system", {"reason": "lru_close"}, "system")
                     await victim.close("lru_close")
                 self.check_folders(paths, tid)
             self.reserved[tid] = paths
@@ -153,7 +189,8 @@ class Service:
                 continue
             self.files.retry()
             for tid, session in list(self.sessions.items()):
-                if session.task["engine"] == "headless" or self.lock(tid).locked() or tid in self.reserved or session.closing:
+                if (session.task["engine"] == "headless" or self.lock(tid).locked() or tid in self.reserved
+                        or self.sessions.get(tid) is not session or session.closing or session.task["process"].get("cleanup_pending")):
                     continue
                 t = session.task
                 now = time.time()
@@ -161,11 +198,6 @@ class Service:
                 if (self.config.idle_close_minutes and not t["claims"] and t["session_open"]
                         and now-t["last_activity"] >= 60*self.config.idle_close_minutes):
                     async with self.lock(tid):
-                        try:
-                            session.require("close")
-                        except BridgeError:
-                            continue
-                        session.journal.emit("system", {"reason": "idle_close"}, "system")
                         with suppress(BridgeError):
                             await session.close("idle_close")
 
@@ -174,7 +206,8 @@ class Service:
         self.wake()
         async def stop_one(s):
             async with self.lock(s.task["task_id"]):
-                await s.close("broker_stopped", force=True)
+                if self.sessions.get(s.task["task_id"]) is s:
+                    await s.close("broker_stopped", force=True)
         try:
             if self.jobs:
                 await asyncio.gather(*tuple(self.jobs), return_exceptions=True)
@@ -275,7 +308,6 @@ class Service:
             return self.answer(req, a["response"], "agent")
         t = self.task(a["task_id"])
         if name == "capabilities":
-            from .contract import session_capabilities
             return {**{k: t[k] for k in ("task_id", "mode", "model", "effort", "available_modes", "available_models",
                                          "config_options", "available_commands", "tier")},
                     "prompt_capabilities": t["capabilities"].get("promptCapabilities", {}),
@@ -336,6 +368,16 @@ class Service:
             model = t.get("_headless_settings", {}).get("model")
         await self.workers.run(self.native.check_settings, model, args.get("effort"), known)
 
+    async def rollback_launch(self, session, reason):
+        """Do not restore or discard a task record if its new process is still owned."""
+        try:
+            await session.close(reason, force=True)
+        except (BridgeError, OSError) as exc:
+            if session.task["process"].get("cleanup_pending"):
+                if isinstance(exc, BridgeError):
+                    exc.ids.update(task_id=session.task["task_id"], project_id=session.task["project_id"])
+                raise
+
     async def import_session(self, a, project):
         sid = a["session_id"]
         row = self.store.db.execute("SELECT id FROM tasks WHERE session=?", (sid,)).fetchone()
@@ -361,8 +403,7 @@ class Service:
                     s.journal.save()
                 return compact(t)
             except BaseException as exc:
-                with suppress(BridgeError, OSError):
-                    await s.close("import_failed", force=True)
+                await self.rollback_launch(s, "import_failed")
                 if isinstance(exc, BridgeError) and exc.uncertain:
                     life.lost(t, s.journal.turn, uncertain=True)
                     s.journal.save()
@@ -442,8 +483,10 @@ class Service:
                     exc = BridgeError("internal_error", "Task initialization failed", uncertain=bool(t["process"]["alive"]))
                 exc.ids["task_id"] = t["task_id"]
                 exc.ids["project_id"] = project["project_id"]
-                with suppress(BridgeError, OSError):
-                    await session.close("startup_failed", force=True)
+                try:
+                    await self.rollback_launch(session, "startup_failed")
+                except BridgeError as cleanup_error:
+                    return cleanup_error
                 if exc.uncertain:
                     life.lost(t, session.journal.turn, uncertain=True)
                 else:
@@ -479,10 +522,33 @@ class Service:
             raise BridgeError("state_conflict", f"The previous Antigravity PID {pid} is live. {message}",
                               pid=pid, reconciliation={"before": life.snapshot(t), "previous_process": report},
                               next_steps=steps)
+        if not closing and t["process"].get("cleanup_pending") and t["task_id"] in self.sessions:
+            raise BridgeError("state_conflict", "The previous process tree has not been verified stopped",
+                              shutdown=t["process"].get("shutdown"), next_steps=[CLOSE_BEFORE_RESUME])
         return report
+
+    async def verify_previous_cleanup(self, t):
+        """After a restart, only prove absence. Never terminate by a stored PID."""
+        process = t["process"]
+        shutdown = process["shutdown"]
+        if not await self.process_control.run(previous_tree_absent, t):
+            raise BridgeError("state_conflict", "Cannot verify that the previous broker's process tree stopped",
+                              shutdown=shutdown, next_steps=[
+                                  "Check the previous process tree on this host before retrying agy_close. "
+                                  "A broker restart alone cannot establish that its descendants exited."])
+        native = shutdown["native_close"]
+        receipt = life.shutdown(shutdown["method"], "unacknowledged" if native == "pending" else native, confirmed=True)
+        process.update(cleanup_pending=False, shutdown=receipt)
+        t.pop("_cleanup_started_ns", None)
+        t.pop("_process_job", None)
+        return receipt
 
     async def reopen(self, t, replay):
         previous = self.check_previous(t)
+        if t["process"].get("cleanup_pending"):
+            await self.verify_previous_cleanup(t)
+            life.claims(t)
+            self.store.save_task(t)
         self.check_checkout(t)
         if not t["session_id"]:
             raise BridgeError("state_conflict", "This task has no native session ID to resume")
@@ -525,8 +591,7 @@ class Service:
             s.journal.touch()
             s.journal.save()
         except BaseException:
-            with suppress(BridgeError, OSError):
-                await s.close("resume_failed", force=True)
+            await self.rollback_launch(s, "resume_failed")
             t.update(old)
             s.journal.save()
             raise
@@ -544,6 +609,8 @@ class Service:
         tid = a["task_id"]
         t = self.task(tid)
         s = self.sessions.get(tid)
+        if s and t["engine"] == "acp" and s.closing:
+            raise BridgeError("state_conflict", "A native shutdown is already in progress")
         if name == "close":
             action = a.get("action", "close")
             self.check_previous(t, closing=action in ("close", "archive", "forget"))
@@ -551,8 +618,12 @@ class Service:
                 return compact(t)
             if action == "unarchive" and t["status"] != "archived":
                 raise BridgeError("state_conflict", "Unarchive requires an archived task")
+            shutdown = None
             if s:
-                await s.close("closed", force=t["status"] in life.LOST)
+                shutdown = await s.close("closed", force=t["status"] in life.LOST)
+            elif t["process"].get("cleanup_pending"):
+                shutdown = await self.verify_previous_cleanup(t)
+            details = {"shutdown": shutdown} if shutdown else {}
             if t["engine"] == "headless":
                 self.files.schema(t)
             if action == "forget":
@@ -565,7 +636,7 @@ class Service:
             self.store.save_task(t)
             self.store.event(t, "system", "system", {"action": action})
             self.wake()
-            return compact(t)
+            return {**compact(t), **details}
         if t["status"] == "archived":
             raise BridgeError("state_conflict", "Unarchive this task first")
         if name == "resume":
@@ -604,7 +675,8 @@ class Service:
             steer = a.get("steer", False)
             if steer and t["engine"] == "headless":
                 raise BridgeError("state_conflict", "Headless turns cannot be steered")
-            if bool(s and s.outstanding) != steer or t["status"] in ("interrupting", "starting") or (not steer and t["pending_requests"]):
+            if (bool(s and s.outstanding) != steer or t["status"] in ("interrupting", "starting")
+                    or (not steer and (t["pending_requests"] or t["turn_status"] == "running"))):
                 raise BridgeError("state_conflict", "Steer a running turn, or send a follow-up after it finishes")
             self.check_folders([t["workdir"], *t["add_dirs"]], tid)
             self.check_checkout(t)
@@ -620,9 +692,10 @@ class Service:
                 try:
                     await s.launch(a, content)
                 except BridgeError as exc:
-                    life.failed(t, exc)
-                    s.journal.save()
-                    self.depart(s)
+                    if not t["process"].get("cleanup_pending"):
+                        life.failed(t, exc)
+                        s.journal.save()
+                        self.depart(s)
                     raise
                 finally:
                     self.reserved.pop(tid, None)

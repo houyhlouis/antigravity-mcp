@@ -28,6 +28,17 @@ def hold_until_released(path):
 class FaultPeer(fake_agy.Fake):
     prompts = 0
 
+    def handle(self, msg):
+        if msg.get("method") == "session/close":
+            close = os.environ.get("FAKE_AGY_AUDIT_CLOSE")
+            if close == "timeout":
+                return  # Discard the request but continue draining stdin until EOF.
+            if close == "refuse":
+                return self.error(msg["id"], -32602, "Synthetic close rejection")
+            if close == "disconnect":
+                os._exit(17)
+        super().handle(msg)
+
     def session(self):
         value = super().session()
         if FAULT == "independent_stdio":
@@ -38,7 +49,20 @@ class FaultPeer(fake_agy.Fake):
             guard.with_suffix(".pid").write_text(str(child.pid), encoding="ascii")
         elif FAULT in ("modes", "models", "configOptions"):
             value[FAULT] = None
+        elif FAULT == "bad_session":
+            value.update(modes={"availableModes": [None, {}, {"id": "plan"}], "currentModeId": []},
+                         models={"availableModels": None, "currentModelId": {}}, _meta=None)
         return value
+
+    def options(self):
+        if FAULT == "bad_session":
+            return [None, {}, {"id": []}, {"id": "model", "options": [None, {"options": None}]}]
+        return super().options()
+
+    def update(self, update_type, **data):
+        if FAULT == "mixed_usage" and update_type == "usage_update":
+            data["used"] = float("inf")
+        super().update(update_type, **data)
 
     def run_turn(self, turn, prompt):
         self.prompts += 1
@@ -48,8 +72,31 @@ class FaultPeer(fake_agy.Fake):
         super().run_turn(turn, prompt)
 
     def reply(self, rid, value):
-        if FAULT == "null_usage" and self.prompts == 1 and "stopReason" in value:
-            value = {**value, "usage": None}
+        if FAULT == "bad_session" and "agentInfo" in value:
+            value["agentInfo"] = None
+            value["agentCapabilities"].update(promptCapabilities=None, sessionCapabilities=None,
+                                              session_capabilities={"close": "invalid"})
+        if self.prompts == 1 and "stopReason" in value:
+            if FAULT == "null_usage":
+                value["usage"] = None
+            elif FAULT == "bad_usage":
+                value["usage"] = "invalid"
+            elif FAULT == "mixed_usage":
+                value["usage"] = {"inputTokens": 2, "outputTokens": -1, "bad": [1], "bool": True,
+                                  "overflow": float("inf")}
+            elif FAULT == "bad_result":
+                value = []
+            elif FAULT == "missing_reason":
+                del value["stopReason"]
+            elif FAULT == "bad_reason":
+                value["stopReason"] = {}
+            elif FAULT == "unknown_reason":
+                value["stopReason"] = "future_stop"
+            elif FAULT == "local_reason":
+                value["stopReason"] = "broker_stopped"
+            elif FAULT == "duplicate":
+                super().reply(rid, value)
+                value = {"stopReason": "refusal"}
         if FAULT == "lose_second" and "agentInfo" in value:
             value["agentInfo"]["version"] = os.environ["FAKE_AGY_VERSION"]
         super().reply(rid, value)

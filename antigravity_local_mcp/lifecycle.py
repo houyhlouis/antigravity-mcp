@@ -1,4 +1,5 @@
 """Task and turn transitions, including durable folder reservations."""
+import math
 import time
 import uuid
 
@@ -45,12 +46,20 @@ def claims(task):
             reasons.append(("background", "Antigravity has active background work"))
         if task["background"]["subagents_possibly_running"]:
             reasons.append(("subagents", "Native subagents may still be running"))
+    if task["process"].get("cleanup_pending"):
+        reasons.append(("cleanup", "Owned process cleanup has not been confirmed"))
     task["claims"] = [{"path": path, "kind": k, "reason": v}
                       for path in (task["workdir"], *task["add_dirs"]) for k, v in reasons]
 
 
 def snapshot(t):
     return {k: t[k] for k in ("status", "turn_id", "turn_status", "activity")}
+
+
+def shutdown(method, native_close="not_requested", *, confirmed=False):
+    acknowledged = native_close == "acknowledged"
+    return dict(method=method, native_close=native_close, native_acknowledged=acknowledged,
+                cleanup_confirmed=confirmed, uncertain=not (confirmed and acknowledged))
 
 
 def ready(t):
@@ -81,15 +90,48 @@ def start_turn(t, prompt):
                 evidence_complete=False, evidence_lost=False, status="running")
 
 
+def native_reason(value):
+    """Keep diagnostic text for future stop reasons, excluding local close signals."""
+    if not isinstance(value, str) or not value.strip() or value in ("closed", "broker_stopped"):
+        return None
+    try:
+        return value if preview(value, 128) == value else None
+    except UnicodeError:
+        return None
+
+
+def accounting_number(value):
+    # Both engines can mix integers and floating point counters across turns.
+    # Exclude values that cannot be represented during addition or subtraction.
+    try:
+        return type(value) in (int, float) and value >= 0 and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def usage_values(value):
+    if not isinstance(value, dict):
+        return {}
+    return {key: amount for key, amount in value.items()
+            if isinstance(key, str) and key.isprintable() and accounting_number(amount)}
+
+
 def add_usage(total, delta):
-    for key, value in delta.items():
-        if type(value) in (int, float):
-            total[key] = total.get(key, 0) + value
+    for key, value in usage_values(delta).items():
+        previous = total.get(key, 0)
+        amount = previous + value if accounting_number(previous) else value
+        if accounting_number(amount):
+            total[key] = amount
 
 
-def finish_turn(t, turn, reason, usage, error=None):
+def finish_turn(t, turn, reason, usage, error=None, *, unknown=False):
     status, ts = "completed", "completed"
-    if error:
+    if unknown or (not error and reason not in ("end_turn", "cancelled", "closed", "broker_stopped",
+                                                "refusal", "max_tokens", "max_turn_requests")):
+        status, ts = "failed", "unknown"
+        error = error or BridgeError("invalid_response", "Antigravity returned an invalid terminal result")
+        turn["evidence_lost"] = True
+    elif error:
         status, ts = "failed", "failed"
     elif reason in ("cancelled", "closed", "broker_stopped"):
         status, ts = "interrupted", "cancelled"
@@ -98,11 +140,9 @@ def finish_turn(t, turn, reason, usage, error=None):
     elif reason in ("max_tokens", "max_turn_requests"):
         status, ts = "failed", "truncated"
         error = BridgeError("turn_truncated", "The turn reached its limit", next_steps=["Send a follow-up to continue."])
-    elif reason != "end_turn":
-        status, ts, error = "failed", "unknown", BridgeError("native_rejected", f"Unknown stop reason: {reason}")
     t.update(status=status, activity="none", turn_status=ts, stop_reason=reason, error=error.to_dict() if error else None)
     turn.update(ended_at=time.time(), stop_reason=reason, usage=usage, status=ts,
-                evidence_complete=not turn["evidence_lost"] and ts != "unknown")
+                evidence_complete=not turn["evidence_lost"] and not turn.get("evidence_pending"))
     t["usage"]["last_turn"] = usage
     add_usage(t["usage"]["cumulative"], usage)
 

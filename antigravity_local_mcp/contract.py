@@ -10,8 +10,14 @@ CLIENT_CAPABILITIES = {"fs": {"readTextFile": False, "writeTextFile": False},
                        "terminal": False, "elicitation": {"form": {}}}
 
 
+def object_field(value, name):
+    """Optional ACP objects may be absent or explicitly null."""
+    field = value.get(name)
+    return field if isinstance(field, dict) else {}
+
+
 def session_capabilities(capabilities):
-    result = {**capabilities.get("session_capabilities", {}), **capabilities.get("sessionCapabilities", {})}
-    if capabilities.get("loadSession", capabilities.get("load_session")):
+    result = {**object_field(capabilities, "session_capabilities"), **object_field(capabilities, "sessionCapabilities")}
+    if capabilities.get("loadSession", capabilities.get("load_session")) is True:
         result.setdefault("load", {})
-    return {k: v for k, v in result.items() if v is not False and v is not None}
+    return {k: v for k, v in result.items() if isinstance(v, dict) or v is True}

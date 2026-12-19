@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 
@@ -114,9 +115,47 @@ def configure_child_watcher():
         asyncio.get_event_loop_policy().set_child_watcher(asyncio.PidfdChildWatcher())
 
 
-def kill_owned_group(pid, *, root_exited=False):
+def _check_group(pid):
     if sys.platform == "win32":
         raise OSError("Requires a POSIX process group")
+    if type(pid) is not int or not 1 < pid <= 0x7fffffff or pid == os.getpgrp():
+        raise OSError("Invalid child process group")
+
+
+def job_running(name):
+    from .windows_jobs import job_running as windows_job_running
+    return windows_job_running(name)
+
+
+def group_running(pid):
+    """Read-only probe. A reparented zombie can keep a Linux group ID allocated."""
+    _check_group(pid)
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    if not sys.platform.startswith("linux"):
+        return True
+    zombies = False
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if os.getpgid(int(entry.name)) != pid:
+                    continue
+                state = Path(entry.path, "stat").read_bytes().rsplit(b") ", 1)[-1][:1]
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # The process vanished between checks.
+            if state != b"Z":
+                return True
+            zombies = True
+    # If everyone vanished during enumeration, confirm ESRCH on a fresh probe.
+    return not zombies
+
+
+def kill_owned_group(pid, *, root_exited=False):
+    _check_group(pid)
     if root_exited:
         # The original leader has been reaped. An occupied PID now belongs to
         # someone else; an unoccupied PID may still name our surviving group.
@@ -124,43 +163,41 @@ def kill_owned_group(pid, *, root_exited=False):
             os.kill(pid, 0)
         except ProcessLookupError:
             pass
-        except PermissionError:
-            return
         else:
-            return
+            return False
     try:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
-        pass
+        return False
+    return True
+
+
+def wait_empty(running, *args, timeout=5):
+    """Wait off the broker loop for positive group/job accounting after termination."""
+    deadline = time.monotonic() + timeout
+    while running(*args):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Owned processes are still running after termination")
+        time.sleep(min(0.02, left))
+
+
+async def _wait_empty(running, *args, timeout=5):
+    await asyncio.to_thread(wait_empty, running, *args, timeout=timeout)
 
 
 async def terminate_tree(process, job=None, *, transport=None):
-    """Force-stop the owned tree, then release remaining pipes and reap the root."""
-    if sys.platform == "win32":
-        from .windows import taskkill_argv
-        # A job still identifies descendants after root exit. A bare PID does not.
-        if not (job is not None and job.kill()) and process.returncode is None:
-            try:
-                killer = await asyncio.create_subprocess_exec(*taskkill_argv(process.pid), stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **child_process_options())
-                try:
-                    await asyncio.wait_for(killer.wait(), 5)
-                finally:
-                    if killer.returncode is None:
-                        try:
-                            killer.kill()
-                        except ProcessLookupError:
-                            pass
-                        await asyncio.wait_for(killer.wait(), 1)
-            except OSError:
-                pass
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-    elif process.returncode is None or transport is not None:
-        kill_owned_group(process.pid, root_exited=process.returncode is not None)
+    """Stop an owned tree, reap its root, and confirm no live group/job members remain."""
+    check_group = False
+    failure = None
+    try:
+        if sys.platform == "win32":
+            from .windows_jobs import stop_tree
+            await stop_tree(process, job, transport)
+        elif process.returncode is None or transport is not None:
+            check_group = kill_owned_group(process.pid, root_exited=process.returncode is not None)
+    except OSError as exc:
+        failure = exc
     if transport is not None:
         # An unassigned, already-orphaned child may still hold the writing end.
         # Asyncio's root wait can depend on all three pipe transports closing.
@@ -172,7 +209,16 @@ async def terminate_tree(process, job=None, *, transport=None):
                         pipe.abort()  # Discard buffered input to a helper that inherited stdin.
                 else:
                     pipe.close()
-    await asyncio.wait_for(process.wait(), 5)
+    try:
+        await asyncio.wait_for(process.wait(), 5)
+    except TimeoutError as exc:
+        raise failure or TimeoutError("The owned root did not exit") from exc
+    if failure:
+        raise failure
+    if job is not None:
+        await _wait_empty(job.running)
+    elif check_group:
+        await _wait_empty(group_running, process.pid)
 
 
 async def stdio_lines(stream, limit=1024 * 1024):

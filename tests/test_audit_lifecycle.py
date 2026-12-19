@@ -16,7 +16,7 @@ NEW = ["initialize", "session/new"]
 
 class LifecycleTests(LifecycleHarness):
     # Promote one finding at a time. Each run requires exactly one outcome.
-    repairs = set()
+    repairs = {"AG-01", "AG-03"}
 
     def check(self, finding, actual, *, baseline, repaired):
         self.assertEqual(actual, repaired if finding in self.repairs else baseline, finding)
