@@ -123,7 +123,8 @@ CATALOG = [
          "Status may be interrupting. Watch agy_events for a terminal state. Use agy_close to stop background work and subagents.",
          {**TASK, **OP, "expected_turn_id": CURRENT_TURN},
         ("task_id", "expected_turn_id"), keyed=True),
-    tool("events", "Read the journal for task_id or task_ids (default all tasks). Reuse the returned cursor with the same selection and filters.", {**TASK,
+    tool("events", "Read the journal for task_id or task_ids (default all tasks). Reuse the returned cursor with the same selection and filters. "
+         "Use agy_requests for pending decisions.", {**TASK,
         "task_ids": {**array(KEY, 50), "description": "Nonempty alternative to task_id."},
         "after": {**OFFSET, "description": "Exclusive journal position (default 0)."},
         "cursor": {**OFFSET, "description": "Alias for after. Both must match if supplied."}, "limit": LIMIT,
@@ -166,7 +167,8 @@ CATALOG = [
         locations=LOCATION, conditions=(SESSION_ACTIONS,)),
     tool("history", "Page turn summaries, newest first.", {**TASK, **PAGE}, ("task_id",), read=True),
     tool("diff", "Page patch or stat by character. Refused during a turn or workspace reservation. "
-         "Git compares the whole workspace to HEAD or the worktree base. Without Git, read observed edits. " + PATCH_FILES, {**TASK, **PAGE,
+         "Git compares the whole workspace to HEAD or the worktree base. Without Git, some edits lack hunks. "
+         "Check coverage and observed_paths. " + PATCH_FILES, {**TASK, **PAGE,
          "turn_id": {**KEY, "description": "Git only checks this turn exists. Without Git, selects this turn's observed edits."},
          "format": enum("patch", "stat")}, ("task_id",), read=True),
     tool("worktrees", "Plan(name, repo or project_id, optional base) returns plan_id. Create(plan_id, operation key) returns project_id. "

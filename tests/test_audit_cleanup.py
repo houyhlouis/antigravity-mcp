@@ -17,8 +17,6 @@ from tests.helpers import Harness
 
 
 class AuditCleanup(Harness):
-    repaired = False
-
     async def asyncSetUp(self):
         self.files()
         self.resources = AsyncExitStack()
@@ -78,8 +76,7 @@ class AuditCleanup(Harness):
         self.assertEqual(page["content"], "shared")
         self.assertEqual(self.native(), [])
         observed = (first, same, fresh, pending, blob.exists())
-        self.assertEqual(observed, ("forgotten", "forgotten", "not_found", 1, False) if self.repaired
-                         else ("PermissionError", "operation_uncertain", "not_found", 0, True))
+        self.assertEqual(observed, ("forgotten", "forgotten", "not_found", 1, False))
 
     async def test_ag09_prior_operation_after_forget(self):
         start = {"prompt": "fixture prompt", "name": "private fixture name", "request_id": "start"}
@@ -101,7 +98,7 @@ class AuditCleanup(Harness):
                          ["initialize", "session/new", "session/prompt", "session/close"])
         self.assertEqual((await self.call("list"))["tasks"], [])
         saved = [self.store.one("SELECT result FROM operations WHERE id=?", key) for key in ("start", "prior")]
-        expected = [forgotten, forgotten] if self.repaired else [task, prior]
+        expected = [forgotten, forgotten]
         self.assertEqual([replay_start, replay_close], expected)
         self.assertEqual(saved, expected)
 
@@ -174,18 +171,13 @@ class AuditCleanup(Harness):
             self.assertEqual(await self.git("worktree", "list", "--porcelain"), registration)
         registered = pid in {p["project_id"] for p in (await self.call("projects"))["projects"]}
         self.assertEqual(self.native(), [])
-        if self.repaired:
-            self.assertTrue(retained, "Keep the private receipt until SQLite acknowledges removal")
-            self.assertEqual(fault, "recoverable")
-            # Recovery acknowledges the original operation. Only its own key
-            # may replay that result, including when the path is now reused.
-            self.assertEqual(results, ["not_found", (pid, True, False), "not_found"])
-            self.assertFalse(registered)
-            self.assertFalse(receipt.exists())
-        else:
-            self.assertEqual(fault, "raw SQLite error")
-            self.assertEqual((retained, registered, results),
-                             (False, True, ["worktree_refused", "operation_uncertain", "worktree_refused"]))
+        self.assertTrue(retained, "Keep the private receipt until SQLite acknowledges removal")
+        self.assertEqual(fault, "recoverable")
+        # Recovery acknowledges the original operation. Only its own key
+        # may replay that result, including when the path is now reused.
+        self.assertEqual(results, ["not_found", (pid, True, False), "not_found"])
+        self.assertFalse(registered)
+        self.assertFalse(receipt.exists())
 
     async def test_ag09_unregister_after_cleanup(self):
         await self.check_cleanup(replace=False)
@@ -195,7 +187,4 @@ class AuditCleanup(Harness):
 
 
 def repair_contract():
-    class Repaired(AuditCleanup):
-        repaired = True
-
-    return unittest.defaultTestLoader.loadTestsFromTestCase(Repaired)
+    return unittest.defaultTestLoader.loadTestsFromTestCase(AuditCleanup)

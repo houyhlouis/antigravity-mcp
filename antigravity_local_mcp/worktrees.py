@@ -189,6 +189,17 @@ def _identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def _gitfile_identity(target):
+    # Directory inodes and an admin directory name may both be reused after
+    # 'worktree remove'. Also bind the gitfile created by 'worktree add'.
+    info = _path(target / ".git").lstat()
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _binding(record):
+    return _digest({k: v for k, v in record.items() if k != "cleanup"})
+
+
 def _file(path, limit=_OUTPUT):
     path = _path(path)
     if sys.platform == "win32":
@@ -652,7 +663,8 @@ class WorktreeHelper:
     def registration(self, path):
         """Read a private managed receipt's locator without running Git."""
         record = self._read(_path(path))
-        return {name: record[name] for name in ("path", "repo", "git_common_dir", "branch", "base_commit")}
+        return {name: record[name] for name in ("path", "repo", "git_common_dir", "branch", "base_commit", "checkout_id")
+                if name in record}
 
     def _read(self, target):
         path = self._receipt(target)
@@ -662,6 +674,10 @@ class WorktreeHelper:
         if (not isinstance(raw, dict) or raw.get("format") != 1 or not same_object(raw["path"], target)
                 or raw["branch"] != "agy/" + _name(Path(raw["path"]).name) or not _OID.fullmatch(raw["base_commit"])):
             raise _refuse("The private worktree receipt does not match the requested directory.")
+        if not isinstance(raw.get("cleanup", {}), dict):
+            raise _refuse("Invalid private worktree cleanup receipt.")
+        if raw.get("cleanup", {}).get("complete"):
+            raise _refuse("This checkout was removed. Its private receipt is pending retirement.")
         return raw
 
     def _write(self, target, record, git, *, replace=False):
@@ -733,7 +749,7 @@ class WorktreeHelper:
             return self._plan(git, self._repository(git, top), name, base)
 
     @_boundary
-    def create(self, plan) -> dict:
+    def create(self, plan, *, checkout_id=None) -> dict:
         if not isinstance(plan, dict) or not isinstance(plan.get("branch"), str):
             raise _refuse("Supply the complete worktree plan.")
         name = _name(plan["branch"].removeprefix("agy/"))
@@ -747,6 +763,8 @@ class WorktreeHelper:
                 target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 _identity(target.parent)
                 record = {**plan, "format": 1, "common_id": _identity(repo.common), "state": "creating"}
+                if checkout_id:
+                    record["checkout_id"] = checkout_id
                 self._write(target, record, git)
                 try:
                     git.run(["worktree", "add", "-b", plan["branch"], "--", str(target), plan["base_commit"]], repo)
@@ -754,7 +772,7 @@ class WorktreeHelper:
                     if not same_object(common, repo.common):
                         raise _refuse("The new worktree registered under a different Git directory.")
                     record.update(state="registered", admin=str(admin), admin_id=_identity(admin),
-                                  target_id=_identity(target))
+                                  target_id=_identity(target), gitfile_id=_gitfile_identity(target))
                     self._write(target, record, git, replace=True)
                 except (OSError, BridgeError) as exc:
                     raise BridgeError("worktree_refused", "Creation stopped. Inspect the target and branch before retrying.",
@@ -771,6 +789,9 @@ class WorktreeHelper:
         if record["state"] != "creating" and (not same_object(admin, record["admin"]) or
                 _identity(admin) != record["admin_id"] or _identity(target) != record["target_id"]):
             raise _refuse("The registered directory was replaced.")
+        gitfile = record.get("gitfile_id") or record.get("cleanup", {}).get("gitfile_id")
+        if gitfile and gitfile != _gitfile_identity(target):
+            raise _refuse("The registered gitfile was replaced.")
         repo = git.repository(target)
         if not same_object(repo.common, common):
             raise _refuse("The registered common Git directory changed.")
@@ -860,20 +881,82 @@ class WorktreeHelper:
                 return self._diff(git, repo, base, max_bytes, stat_only)
 
     @_boundary
-    def cleanup(self, path, *, keep_branch=False) -> dict:
+    def cleanup_binding(self, project):
+        """Bind the exact private receipt to SQLite before dispatching Git."""
+        target = _path(project["path"])
+        record = self._read(target)
+        if (not project.get("checkout_id") or record.get("checkout_id", project["checkout_id"]) != project["checkout_id"]
+                or any(record[k] != project[k] for k in ("branch", "base_commit"))
+                or any(not same_object(record[k], project[k]) for k in ("repo", "git_common_dir"))):
+            raise _refuse("The registered checkout does not match its private receipt.")
+        return {"receipt": self._receipt(target).name, "binding": _binding(record), "path": str(target),
+                "branch": record["branch"], "checkout_id": project["checkout_id"]}
+
+    @_boundary
+    def cleanup_proof(self, intent):
+        """Completed proof is private. Never consult a potentially reused checkout."""
+        if not re.fullmatch(r"[0-9a-f]{64}\.json", intent["receipt"]):
+            raise _refuse("Invalid cleanup receipt.")
+        data = _file(self._private / intent["receipt"], 65536)
+        record = json.loads(data)
+        if not isinstance(record, dict) or _binding(record) != intent["binding"]:
+            raise _refuse("The private checkout receipt has changed.")
+        marker = record.get("cleanup")
+        if not isinstance(marker, dict) or marker.get("ticket") != intent["ticket"]:
+            return None
+        if marker.get("complete") is not True:
+            return None
+        result = marker["result"]
+        if (not isinstance(result, dict) or set(result) != {"path", "branch", "removed", "branch_kept"}
+                or result["path"] != intent["path"] or result["branch"] != intent["branch"]
+                or type(result["removed"]) is not bool or type(result["branch_kept"]) is not bool
+                or (result["removed"] and result["branch_kept"] != intent["keep_branch"])):
+            raise _refuse("Invalid worktree cleanup result.")
+        return result, hashlib.sha256(data).hexdigest()
+
+    @_boundary
+    def confirm_cleanup(self, intent):
+        """After a crash, prove an already absent checkout without deleting any Git state."""
+        target = _path(intent["path"])
+        record = self._read(target)
+        if (_binding(record) != intent["binding"] or record.get("cleanup", {}).get("ticket") != intent["ticket"]
+                or os.path.lexists(target)):
+            return False
+        with self._session(checkout=target) as git, self._lock(record["git_common_dir"]):
+            state = self._missing(git, target, record)
+            if state["registered"] or bool(state["head"]) != intent["keep_branch"] or os.path.lexists(target):
+                return False
+            self._removed(git, target, record, intent, True, intent["keep_branch"])
+            return True
+
+    def _removed(self, git, target, record, intent, removed, branch_kept):
+        result = {"path": str(target), "branch": record["branch"], "removed": removed, "branch_kept": branch_kept}
+        if intent:
+            if self._receipt(target).name != intent["receipt"] or self._read(target) != record:
+                raise _refuse("The private receipt changed during cleanup.")
+            record["cleanup"] = {"ticket": intent["ticket"], "complete": True, "result": result}
+            self._write(target, record, git, replace=True)
+        else:
+            self._receipt(target).unlink()
+        return result
+
+    @_boundary
+    def cleanup(self, path, *, keep_branch=False, intent=None) -> dict:
         if type(keep_branch) is not bool:
             raise BridgeError("invalid_arguments", "keep_branch must be boolean.")
         target = _path(path)
         with self._session(checkout=target) as git:
             record = self._read(target)
             with self._lock(record["git_common_dir"]):
+                if intent and (intent["binding"] != _binding(record) or self._receipt(target).name != intent["receipt"]):
+                    raise _refuse("The private checkout receipt has changed.")
                 if not os.path.lexists(target):
                     state = self._missing(git, target, record)
                     if state["registered"] or (state["head"] and not keep_branch):
                         raise _refuse("The directory is missing. Inspect its Git registration and remaining branch.")
-                    self._receipt(target).unlink()
-                    return {"path": str(target), "branch": record["branch"], "removed": False,
-                            "branch_kept": bool(state["head"])}
+                    return self._removed(git, target, record, intent, False, bool(state["head"]))
+                if record["state"] == "creating":
+                    raise _refuse("Creation stopped before the checkout identity was recorded. Inspect it manually.")
                 repo, entry = self._managed(git, target, record)
                 if "locked" in entry:
                     raise _refuse("Git has locked this worktree.")
@@ -882,6 +965,12 @@ class WorktreeHelper:
                     raise _refuse("The worktree has changes, ignored files, index flags or submodule files.")
                 if report["commits_ahead"] and not keep_branch:
                     raise _refuse("The branch contains commits outside its base. Use keep_branch to preserve them.")
+                if intent:
+                    if self._read(target) != record:
+                        raise _refuse("The private receipt changed during cleanup.")
+                    record["cleanup"] = {"ticket": intent["ticket"], "complete": False,
+                                         "gitfile_id": _gitfile_identity(target)}
+                    self._write(target, record, git, replace=True)
                 _check_checkout_files(target, staged)
                 env = _snapshot(git, repo, [], staged)
                 args = ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "HEAD", "--"]
@@ -890,15 +979,24 @@ class WorktreeHelper:
                 if git.commit(repo, "HEAD") != report["head"]:
                     raise _refuse("The branch moved during cleanup.")
                 repo.verify()
-                git.run(["worktree", "remove", "--", str(target)], git_dir=repo.common)
+                if _identity(target) != record["target_id"] or _identity(repo.admin) != record["admin_id"]:
+                    raise _refuse("The worktree was replaced during cleanup.")
                 try:
+                    git.run(["worktree", "remove", "--", str(target)], git_dir=repo.common)
                     if not keep_branch:
+                        if os.path.lexists(target) or _identity(repo.common) != record["common_id"]:
+                            raise _refuse("The checkout or repository was replaced during cleanup.")
                         if _configuration(repo.admin, repo.common) != {
                                 k: v for k, v in repo.config.items() if k.parent != repo.admin}:
                             raise _refuse("Git configuration changed during cleanup.")
+                        branch = git.run(["rev-parse", "--verify", "--end-of-options", "refs/heads/" + record["branch"]],
+                                         git_dir=repo.common).strip().decode("ascii")
+                        if branch != report["head"]:
+                            raise _refuse("The branch moved during cleanup.")
                         git.run(["branch", "-d", "--", record["branch"]], git_dir=repo.common)
-                    self._receipt(target).unlink()
+                    return self._removed(git, target, record, intent, True, keep_branch)
                 except (BridgeError, OSError) as exc:
-                    raise BridgeError("worktree_refused", "The worktree directory was removed. Inspect the branch.",
-                                      uncertain=True, path=str(target), branch=record["branch"]) from exc
-                return {"path": str(target), "branch": record["branch"], "removed": True, "branch_kept": keep_branch}
+                    raise BridgeError("worktree_refused", "Cleanup stopped. Inspect the worktree and branch.",
+                                      uncertain=True, path=str(target), branch=record["branch"],
+                                      next_steps=["Inspect the checkout before retrying. If only the branch remains, "
+                                                  "use a fresh cleanup key with keep_branch=true."]) from exc

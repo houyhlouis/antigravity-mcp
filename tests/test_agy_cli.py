@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from antigravity_local_mcp import agy_cli as cli
-from antigravity_local_mcp.errors import BridgeError
+from antigravity_local_mcp.errors import BridgeError, native_error
 
 if __package__:
     from . import fake_agy_headless as fake
@@ -162,6 +162,22 @@ class QueryTests(unittest.TestCase):
             client.usage()
         self.assertEqual(caught.exception.code, "not_signed_in")
         self.assertEqual([c["argv"][1] for c in self.calls()], ["/model", "/usage"])
+
+    def test_authentication_wording_and_unrelated_acp_failures(self):
+        for wording in ("Authentication required", "Sign-in required", "Sign in is required", "Not signed in"):
+            with self.subTest(wording=wording):
+                error = native_error({"code": -32000, "message": wording})
+                self.assertEqual(error.code, "not_signed_in")
+                self.assertTrue(error.next_steps)
+                run = Mock(return_value=subprocess.CompletedProcess([], 1, "", wording))
+                self.assertIs(self.client_with(run).sign_in_state()["signed_in"], False)
+        for code, message, expected in ((-32000, "Model unavailable", "native_rejected"),
+                                        (-32000, "Weekly quota exhausted", "quota_exhausted"),
+                                        (-32000, "Rate limit", "rate_limited"),
+                                        (-32602, "Sign-in required", "native_rejected"),
+                                        (429, "Sign-in required", "rate_limited")):
+            with self.subTest(code=code, message=message):
+                self.assertEqual(native_error({"code": code, "message": message}).code, expected)
 
     def test_unavailable_account_commands_do_not_imply_signed_out_or_exhausted_quota(self):
         # Synthetic failures in the documented slash envelope. An account

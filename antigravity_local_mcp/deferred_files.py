@@ -3,6 +3,7 @@ import os
 import re
 import time
 
+from . import retention
 from .errors import BridgeError
 from .security import private_file
 
@@ -103,11 +104,18 @@ class DeferredFiles:
     def retry(self, *, task_id=None):
         # Snapshot just the keys. A batch can contain many multi-megabyte
         # result artifacts, but only one private payload is needed at a time.
-        rows = self.store.db.execute("""SELECT rowid FROM pending_io WHERE retry_after<=?
-            AND (? IS NULL OR task=?) ORDER BY rowid LIMIT 32""", (time.time(), task_id, task_id)).fetchall()
-        for row_id, in rows:
-            row = self.store.db.execute("SELECT rowid,* FROM pending_io WHERE rowid=?", (row_id,)).fetchone()
+        due = time.time()
+        rows = self.store.db.execute("""SELECT rowid,task,turn,kind FROM pending_io WHERE retry_after<=?
+            AND (? IS NULL OR task=?) ORDER BY rowid LIMIT 32""", (due, task_id, task_id)).fetchall()
+        for key in rows:
+            row = self.store.db.execute("""SELECT rowid,* FROM pending_io
+                WHERE rowid=? AND task IS ? AND turn IS ? AND kind IS ? AND retry_after<=?""", (*key, due)).fetchone()
+            if row is None:
+                continue
             operation = row["kind"]
+            if operation in retention.DELETE_KINDS:
+                retention.retry(self.store, row)
+                continue
             if isinstance(operation, str) and re.fullmatch(r"artifact:[0-9a-f]{64}", operation):
                 operation = "artifact"
             elif operation not in ("schema", "stderr") or not isinstance(row["value"], str):

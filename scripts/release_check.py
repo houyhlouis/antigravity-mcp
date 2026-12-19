@@ -149,6 +149,9 @@ def check_install(wheel, directory, env, version):
     result = subprocess.run([str(command), "--version"], cwd=directory, env=env, check=True,
                             capture_output=True, text=True, timeout=15)
     require(result.stdout.strip() == version, "Installed console reported a different version")
+    # Exercise the installed console and module without the checkout on sys.path.
+    subprocess.run([str(python), "-I", str(ROOT / "tests" / "test_operator.py"), str(command)],
+                   cwd=directory, env=env, check=True, timeout=120)
 
 
 def check(*, require_build=False, require_install=False):

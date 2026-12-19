@@ -682,7 +682,7 @@ class EvidenceMigration(Files, unittest.IsolatedAsyncioTestCase):
         with patch.object(Store, "project_at_path", side_effect=AssertionError("re-ran v2 alias migration")):
             db = Store(path.parent)
         self.addCleanup(db.close)
-        self.assertEqual(db.db.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(db.db.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
         self.assertTrue(db.db.execute("SELECT 1 FROM sqlite_master WHERE name='pending_io_due'").fetchone())
         self.assertEqual(db.project_for_id("old-spelling")["project_id"], task["project_id"])
         self.assertEqual(db.task(tid), task)
@@ -700,3 +700,119 @@ class EvidenceMigration(Files, unittest.IsolatedAsyncioTestCase):
         with patch.object(store, "SCHEMA_VERSION", 3), self.assertRaises(BridgeError) as older:
             Store(path.parent)
         self.assertEqual(older.exception.code, "state_newer_schema")
+
+    async def test_v4_cleanup_migration_is_atomic_and_preserves_aliases_and_pending_writers(self):
+        self.files()
+        path, _, task, turn = self.version_three()
+        tid, forgotten = task["task_id"], key()
+        private_dir(path.parent / "logs")
+        orphan_log = path.parent / "logs" / (forgotten + ".stderr.log")
+        os.close(private_file(orphan_log, os.O_CREAT | os.O_WRONLY))
+        private_dir(path.parent / "artifacts")
+        orphan_blob = path.parent / "artifacts" / hashlib.sha256(b"unattributed").hexdigest()
+        with os.fdopen(private_file(orphan_blob, os.O_CREAT | os.O_WRONLY), "wb") as out:
+            out.write(b"unattributed")
+        receipts = [
+            ("import", "agy_sessions", "done", {"task_id": tid, "name": "private import"}),
+            ("opening", "agy_start", "uncertain", {"ids": {"task_id": tid, "project_id": task["project_id"]}}),
+            ("failed", "agy_send", "failed", {"ids": {"task_id": tid}, "message": "private failure"}),
+            ("prior", "agy_start", "done", {"task_id": forgotten, "summary": "private prior task"}),
+            ("removed", "agy_close", "done", {"task_id": forgotten, "forgotten": True}),
+            ("other", "agy_worktrees", "done", {"project_id": tid}),
+        ]
+        digest = hashlib.sha256(b"staged result").hexdigest()
+        connect = sqlite3.connect
+        with closing(connect(path, isolation_level=None)) as db:
+            db.execute("CREATE INDEX pending_io_due ON pending_io(retry_after)")
+            db.execute("PRAGMA user_version=4")
+            db.execute("INSERT INTO artifacts VALUES(?,?)", (tid, digest))
+            db.execute("INSERT INTO pending_io(task,turn,kind,value) VALUES(?,'turn-1',?,'staged result')",
+                       (tid, "artifact:" + digest))
+            db.executemany("INSERT INTO operations VALUES(?,?,'fixture',?,?)",
+                           ((k, tool, status, json_text(value)) for k, tool, status, value in receipts))
+
+        def deny_version_change(code, name, value, *_):
+            if code == sqlite3.SQLITE_PRAGMA and name == "user_version" and value == "5":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def interrupted(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            conn.set_authorizer(deny_version_change)
+            return conn
+
+        with patch.object(sqlite3, "connect", interrupted), self.assertRaises(BridgeError) as failure:
+            Store(path.parent)
+        self.assertEqual(failure.exception.code, "state_invalid")
+        with closing(connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_io").fetchone()[0], 3)
+            self.assertNotIn("task", {r[1] for r in db.execute("PRAGMA table_info(operations)")})
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='worktree_cleanup'").fetchone())
+            self.assertIn("private prior task", db.execute("SELECT result FROM operations WHERE id='prior'").fetchone()[0])
+        self.assertTrue(orphan_log.exists())
+        db = Store(path.parent)
+        self.addCleanup(db.close)
+        self.assertEqual(db.db.execute("PRAGMA user_version").fetchone()[0], 5)
+        self.assertEqual(db.project_for_id("old-spelling")["project_id"], task["project_id"])
+        self.assertEqual(db.task(tid), task)
+        self.assertEqual(db.turn(tid, "turn-1"), turn)
+        self.assertEqual(db.one("SELECT result FROM operations WHERE id='prior'"), {"task_id": forgotten, "forgotten": True})
+        service = Service(self.config, db)
+        self.addAsyncCleanup(service.close)
+        self.assertFalse(orphan_log.exists())
+        self.assertEqual(orphan_blob.read_bytes(), b"unattributed")
+        self.assertEqual(db.artifact_path(tid, digest).read_bytes(), b"staged result")
+        result = await service.call("agy_close", {"task_id": tid, "request_id": "forget", "action": "forget"})
+        for name in ("old", "import", "opening", "failed", "forget"):
+            self.assertEqual(db.one("SELECT result FROM operations WHERE id=?", name), result)
+        self.assertEqual(db.one("SELECT result FROM operations WHERE id='other'"), {"project_id": tid})
+        self.assertFalse((path.parent / "artifacts" / digest).exists())
+        self.assertTrue(orphan_blob.exists())
+        with patch.object(store, "SCHEMA_VERSION", 4), self.assertRaises(BridgeError) as older:
+            Store(path.parent)
+        self.assertEqual(older.exception.code, "state_newer_schema")
+
+    async def test_v4_interrupted_forget_without_any_successful_operation(self):
+        self.files()
+        path, _, existing, _ = self.version_three()
+        private_dir(path.parent / "logs")
+        failed, uncertain, unrelated = key(), key(), key()
+        logs = {}
+        for tid in (failed, uncertain, unrelated):
+            logs[tid] = path.parent / "logs" / (tid + ".stderr.log")
+            os.close(private_file(logs[tid], os.O_CREAT | os.O_WRONLY))
+        owned = [
+            ("failed", "agy_start", "failed", failed),
+            ("interrupted", "agy_close", "uncertain", failed),
+            ("starting", "agy_start", "uncertain", uncertain),
+        ]
+        other = [
+            ("control", "agy_close", {"code": "state_conflict", "ids": {"task_id": unrelated}}),
+            ("conflict", "agy_sessions", {"code": "state_conflict", "ids": {"task_id": failed, "session_id": key()}}),
+            ("miss", "agy_close", {"code": "not_found", "ids": {"task_id": uncertain}}),
+            ("busy", "agy_start", {"code": "workspace_busy", "ids": {"blocking_task_id": failed}}),
+        ]
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("CREATE INDEX pending_io_due ON pending_io(retry_after)")
+            db.execute("PRAGMA user_version=4")
+            for name, tool, status, tid in owned:
+                value = {"code": "native_rejected", "message": "private failure",
+                         "ids": {"task_id": tid, "project_id": existing["project_id"]}}
+                db.execute("INSERT INTO operations VALUES(?,?,'fixture',?,?)", (name, tool, status, json_text(value)))
+            for name, tool, value in other:
+                db.execute("INSERT INTO operations VALUES(?,?,'fixture','refused',?)", (name, tool, json_text(value)))
+        db = Store(path.parent)
+        self.addCleanup(db.close)
+        for name, _, _, tid in owned:
+            self.assertEqual(db.one("SELECT result FROM operations WHERE id=?", name), {"task_id": tid, "forgotten": True})
+        for name, _, value in other:
+            self.assertEqual(db.one("SELECT result FROM operations WHERE id=?", name), value)
+            self.assertIsNone(db.db.execute("SELECT task FROM operations WHERE id=?", (name,)).fetchone()[0])
+        self.assertEqual(db.db.execute("SELECT count(*) FROM pending_io WHERE kind='delete:logs'").fetchone()[0], 2)
+        service = Service(self.config, db)
+        self.addAsyncCleanup(service.close)
+        self.assertFalse(logs[failed].exists())
+        self.assertFalse(logs[uncertain].exists())
+        self.assertTrue(logs[unrelated].exists())
+        self.assertEqual(db.task(existing["task_id"]), existing)

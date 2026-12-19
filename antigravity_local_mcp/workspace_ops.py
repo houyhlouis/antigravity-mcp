@@ -1,7 +1,5 @@
 """Repository-wide claim checks, managed worktree receipts and exact patch artifacts."""
-import difflib
 import hashlib
-import io
 import json
 import os
 import threading
@@ -10,8 +8,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from .checkout_cleanup import CheckoutCleanup
 from .errors import BridgeError
-from .prompts import relative
+from .observed_diff import git_evidence, observed_diff
 from .security import json_text, overlaps, private_file, project_path
 from .store import encoded_content
 from .worktrees import WorktreeHelper, repository_location
@@ -19,14 +18,6 @@ from .worktrees import WorktreeHelper, repository_location
 
 def intersects(left, right):
     return any(overlaps(a, b) for a in left for b in right)
-
-
-def patch_path(path):
-    """Git's C quoting keeps tabs, newlines, spaces and literal quotes unambiguous."""
-    if all(33 <= ord(c) < 127 and c not in '"\\' for c in path):
-        return path
-    return '"' + ''.join(chr(b) if 32 <= b < 127 and chr(b) not in '"\\' else f"\\{b:03o}"
-                         for b in path.encode("utf-8")) + '"'
 
 
 def scope(paths):
@@ -50,13 +41,14 @@ class Workspaces:
         self._helper = None
         self.busy = {}
         self.guards = ContextVar("worktree_claim_guards", default=())
+        self.cleanup = CheckoutCleanup(self)
 
     @property
     def helper(self):
         if self._helper is None:
             config = self.service.config
             self._helper = WorktreeHelper(git_binary=config.git_binary, worktree_root=config.worktree_root,
-                                          private_dir=config.state_dir)
+                                          private_dir=self.store.directory)
         return self._helper
 
     def project(self, args):
@@ -165,7 +157,7 @@ class Workspaces:
             project_id = existing["project_id"] if existing else self.store.project_id(plan["path"])
             self.store.finish(operation, "uncertain", {"ids": {"project_id": project_id}})
         try:
-            result = await self.git(self.helper.create, plan)
+            result = await self.git(self.helper.create, plan, checkout_id=metadata["checkout_id"])
         except BridgeError as exc:
             if exc.uncertain:
                 project = self.store.project(plan["path"], metadata)
@@ -207,14 +199,12 @@ class Workspaces:
         with self.fence([path, project["repo"], project["git_common_dir"]]):
             if action == "inspect":
                 inspected = await self.git(self.helper.inspect, path)
-                if "path" in a and not project.get("checkout_id"):
+                if "path" in a and (not registered or not registered.get("checkout_id")):
                     self.store.project(path, {**{k: project[k] for k in ("repo", "branch", "base_commit", "git_common_dir")},
-                                             "checkout_id": str(uuid.uuid4())})
+                                             "checkout_id": project.get("checkout_id") or str(uuid.uuid4())})
                 return {**inspected, "project_id": project["project_id"]}
             if action == "cleanup":
-                result = await self.git(self.helper.cleanup, path, keep_branch=a.get("keep_branch", False))
-                self.store.unregister_project(project["project_id"])
-                return {**result, "project_id": project["project_id"]}
+                return await self.cleanup.run(project, a["request_id"], a.get("keep_branch", False))
             change = await self.git(self.helper.handoff, path, project["base_commit"])
             return {**self.patch_result(change, tid, project["project_id"], a, always_store=True),
                     "project_id": project["project_id"], **({"task_id": tid} if tid else {})}
@@ -236,8 +226,7 @@ class Workspaces:
         if task["activity"] == "turn" or task["status"] in ("starting", "interrupting"):
             raise BridgeError("state_conflict", "Wait for the turn to finish before requesting a diff")
         path = task["workdir"]
-        if "turn_id" in a:
-            self.store.turn(task["task_id"], a["turn_id"])
+        turn = self.store.turn(task["task_id"], a["turn_id"]) if "turn_id" in a else None
         # Refuse known claims before opening any repository metadata.
         self.check_claims([path, *task.get("_repo_scope", [])])
         location = self.protected_location(path)
@@ -247,9 +236,9 @@ class Workspaces:
             if location:
                 change = await self.git(self.helper.diff, path,
                     base=(task.get("worktree") or {}).get("base_commit"), stat_only=stat)
-                change["source"] = "git"
+                change.update(git_evidence(task, change))
             else:
-                change = self.observed_diff(task, a.get("turn_id"), stat)
+                change = self.observed_diff(task, turn, stat)
             if "patch" in change:
                 return self.patch_result(change, task["task_id"], None, a)
             text = change["stat"]
@@ -257,61 +246,21 @@ class Workspaces:
             end = min(len(text), offset+a.get("limit", len(text)))
             return {**change, "stat": text[offset:end], "offset": offset, "next_offset": end if end < len(text) else None}
 
-    def observed_diff(self, task, turn_id, stat_only):
-        edits = {}
-        turns = ([self.store.turn(task["task_id"], turn_id)] if turn_id else
-                 self.store.rows("SELECT data FROM turns WHERE task=? ORDER BY number", task["task_id"]))
-        root = Path(task["workdir"])
+    def observed_diff(self, task, turn, stat_only):
+        tid = task["task_id"]
+        turns = [turn] if turn else self.store.rows("SELECT data FROM turns WHERE task=? ORDER BY number", tid)
+        return observed_diff(Path(task["workdir"]), task["engine"], turn["turn_id"] if turn else None,
+                             self.observations(tid, turns), stat_only)
+
+    def observations(self, tid, turns):
         for turn in turns:
             for file in turn["files"]:
                 if "artifact_id" not in file:
+                    yield {"path": file.get("path")}
                     continue
-                blob = self.store.artifact_path(task["task_id"], file["artifact_id"])
+                blob = self.store.artifact_path(tid, file["artifact_id"])
                 with os.fdopen(private_file(blob, os.O_RDONLY), "rb") as stream:
-                    edit = json.load(stream)
-                path = Path(edit["path"])
-                if path.is_absolute():
-                    try:
-                        path = relative(root, path)
-                    except BridgeError:
-                        continue
-                if ".." in path.parts or not path.parts or path.anchor or path.drive or path.root or "\x00" in str(path):
-                    raise BridgeError("worktree_refused", "Cannot represent an unsafe native diff path")
-                name = path.as_posix()
-                old = edits[name][0] if name in edits else edit.get("oldText")
-                edits[name] = (old, edit.get("newText"))
-        parts, files, stats = [], [], []
-        size = 0
-        for name, (old, new) in edits.items():
-            if old == new:
-                continue
-            added = removed = 0
-            left, right = patch_path("a/"+name), patch_path("b/"+name)
-            header = f"diff --git {left} {right}\n"
-            if old is None:
-                header += "new file mode 100644\n"
-            elif new is None:
-                header += "deleted file mode 100644\n"
-            size += len(header.encode())
-            if not stat_only:
-                parts.append(header)
-            lines = difflib.unified_diff(io.StringIO(old or "", newline="\n").readlines(),
-                                         io.StringIO(new or "", newline="\n").readlines(),
-                                         left if old is not None else "/dev/null",
-                                         right if new is not None else "/dev/null")
-            for index, line in enumerate(lines):
-                if index >= 2:
-                    added += line.startswith("+")
-                    removed += line.startswith("-")
-                if not line.endswith("\n"):
-                    line += "\n\\ No newline at end of file\n"
-                size += len(line.encode())
-                if size > 1 << 20:
-                    raise BridgeError("result_too_large", "Observed patch exceeds 1 MiB")
-                if not stat_only:
-                    parts.append(line)
-            files.append(name)
-            stats.append(f"{name} | +{added} -{removed}\n")
-        data = "".join(stats if stat_only else parts).encode()
-        return {"files": files, "commits": [], "source": "acp", "truncated": False, "sha256": hashlib.sha256(data).hexdigest(),
-                **({"stat": data.decode()} if stat_only else {"patch": data})}
+                    data = stream.read()
+                if hashlib.sha256(data).hexdigest() != file["artifact_id"]:
+                    raise BridgeError("state_invalid", "Stored artifact does not match its SHA-256")
+                yield json.loads(data)

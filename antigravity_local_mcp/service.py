@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import time
 from copy import deepcopy
 from contextlib import suppress
@@ -13,6 +14,7 @@ from .agy_cli import ACP_LOAD_FIX, stable_since
 from .engine_acp import Session, list_sessions, replay_conversation
 from .engine_headless import PrintSession
 from .deferred_files import DeferredFiles
+from .event_views import compact, read_events
 from .native_queries import NativeQueries, Workers
 from .prompts import check_capabilities, check_stored_settings, current_setting, known_models, prepare, settings
 from .workspace_ops import Workspaces, scope
@@ -25,11 +27,6 @@ from .tools import SETTINGS, arguments, result as mcp_result, success
 
 
 CLOSE_BEFORE_RESUME = "Use agy_close to stop the owned native session before calling agy_resume."
-
-
-def compact(t):
-    return {k: t[k] for k in ("task_id", "project_id", "engine", "name", "session_id", "status", "turn_id", "turn_status",
-                              "activity", "summary", "stop_reason", "session_open", "error", "revision", "redacted") if k in t}
 
 
 def replay_diagnostics(history, version):
@@ -235,6 +232,8 @@ class Service:
 
     async def call(self, name, values):
         a = arguments(name, values)
+        if self.workspaces.cleanup.pending and name in ("agy_worktrees", "agy_projects", "agy_start"):
+            await self.workspaces.cleanup.reconcile()
         key = a.get("request_id") if name not in ("agy_review_request", "agy_respond") else None
         if key:
             old = self.store.begin(key, name, a)
@@ -265,10 +264,14 @@ class Service:
                 exc.ids.setdefault("operation_id", key)
                 state = "uncertain" if exc.uncertain else "failed" if exc.code in (
                     "native_rejected", "quota_exhausted", "rate_limited", "not_signed_in") else "refused"
-                self.store.finish(key, state, exc.to_dict())
+                saved = self.store.finish(key, state, exc.to_dict())
+                if saved is not None:
+                    return public_result(saved, name, a)
             raise
         if key:
-            self.store.finish(key, "done", result)
+            saved = self.store.finish(key, "done", result)
+            if saved is not None:
+                result = saved
         return public_result(result, name, a)
 
     async def query(self, name, a):
@@ -412,7 +415,8 @@ class Service:
                 async with self.lock(tid):
                     with self.store.atomic():
                         s.journal.save()
-                        self.store.finish(a["request_id"], "uncertain", {"ids": {"task_id": tid, "session_id": sid}})
+                        self.store.finish(a["request_id"], "uncertain", {"ids": {"task_id": tid, "session_id": sid}},
+                                          owner=tid)
                         s.journal.emit("task_created", {"imported": True}, "system")
                     s.journal.importing = True
                     await s.open("load")
@@ -422,12 +426,14 @@ class Service:
                 return compact(t)
             except BaseException as exc:
                 await self.rollback_launch(s, "import_failed")
+                if forgotten := self.store.forgotten(a["request_id"]):
+                    return forgotten
                 if isinstance(exc, BridgeError) and exc.uncertain:
                     life.lost(t, s.journal.turn, uncertain=True)
                     s.journal.save()
                     exc.ids["task_id"] = tid
                 else:
-                    self.store.forget(tid)
+                    self.store.forget(tid, failed_import=True)
                 raise
             finally:
                 self.reserved.pop(tid, None)
@@ -472,12 +478,15 @@ class Service:
         self.check_folders([t["workdir"], *dirs])
         session = await self.reserve(t)
         with self.store.atomic():
-            self.store.finish(a["request_id"], "uncertain", {"ids": {"task_id": t["task_id"], "project_id": project["project_id"]}})
+            ids = {"task_id": t["task_id"], "project_id": project["project_id"]}
+            self.store.finish(a["request_id"], "uncertain", {"ids": ids}, owner=t["task_id"])
             session.journal.save()
             session.journal.emit("task_created", {}, "system")
         async def launch():
             try:
                 async with self.lock(t["task_id"]):
+                    if self.store.forgotten(a["request_id"]):
+                        return None
                     executable = await self.preflight_native_settings(t, a)
                     if self.stopping:
                         raise BridgeError("state_conflict", "Broker stopped before the native turn started")
@@ -505,6 +514,10 @@ class Service:
                     await self.rollback_launch(session, "startup_failed")
                 except BridgeError as cleanup_error:
                     return cleanup_error
+                # Rollback may have released the session and yielded. An
+                # intervening forget has already disposed of this journal.
+                if self.store.forgotten(a["request_id"]):
+                    return None
                 if exc.uncertain:
                     life.lost(t, session.journal.turn, uncertain=True)
                 else:
@@ -664,13 +677,14 @@ class Service:
             elif t["process"].get("cleanup_pending"):
                 shutdown = await self.verify_previous_cleanup(t)
             details = {"shutdown": shutdown} if shutdown else {}
+            if action == "forget":
+                try:
+                    return self.store.forget(tid)
+                except sqlite3.DatabaseError as exc:
+                    raise BridgeError("state_invalid", "Cannot commit local task removal",
+                                      next_steps=["Inspect the task and retry forget with a fresh operation key."]) from exc
             if t["engine"] == "headless":
                 self.files.schema(t)
-            if action == "forget":
-                self.store.forget(tid)
-                for suffix in (".stderr.log", ".stderr.log.1"):
-                    (self.store.directory/"logs"/(tid+suffix)).unlink(missing_ok=True)
-                return {"task_id": tid, "forgotten": True}
             life.closed(t, archive=action == "archive")
             life.claims(t)
             self.store.save_task(t)
@@ -773,29 +787,4 @@ class Service:
         return compact(t)
 
     async def events(self, a):
-        ids = a.get("task_ids") or ([a["task_id"]] if "task_id" in a else [])
-        for tid in ids:
-            self.task(tid)
-        after, limit = a.get("after", 0), a.get("limit", 100)
-        deadline = time.monotonic()+a.get("wait_seconds", 0)
-        async with self.condition:
-            while True:
-                events, more = self.store.events(after, ids, limit, a.get("include_thoughts", False))
-                remaining = deadline-time.monotonic()
-                if events or remaining <= 0 or self.stopping:
-                    break
-                try:
-                    async with asyncio.timeout(remaining):
-                        await self.condition.wait()
-                except TimeoutError:
-                    break
-        cursor = events[-1]["seq"] if more else max(after, self.store.cursor())
-        states = [compact(self.task(tid)) for tid in ids] if ids else [compact(t) for t in self.store.tasks(50)]
-        if a.get("view") == "compact":
-            for e in events:
-                if len(str(e["data"])) > 500:
-                    e["data"] = {"preview": preview(e["data"], 500), **({"redacted": True} if e["data"].get("redacted") else {})}
-        if a.get("view") == "outcome":
-            events = []
-        pending = [r for s in states for r in self.task(s["task_id"])["pending_requests"]]
-        return {"events": events, "cursor": cursor, "has_more": more, "tasks": states, "pending_requests": pending}
+        return await read_events(self, a)

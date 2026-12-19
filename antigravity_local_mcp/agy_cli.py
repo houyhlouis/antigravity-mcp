@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from antigravity_local_mcp.errors import BridgeError, RedactedText
+from antigravity_local_mcp.errors import BridgeError, RedactedText, SIGN_IN_REQUIRED
 from .path_identity import within
 from .platforms import kill_owned_group
 
@@ -152,7 +152,7 @@ def _failure(message, native_code=None, status=""):
     markers = f"{message} {status} {native_code}"
     if native_code == -32602:
         code = "native_rejected"
-    elif re.search(r"authentication required|not signed in|unauthenticated", markers, re.I):
+    elif SIGN_IN_REQUIRED.search(markers):
         code = "not_signed_in"
     elif re.search(r"RESOURCE_EXHAUSTED|\bquota\b|weekly limit|spend cap", markers, re.I):
         code = "quota_exhausted"
@@ -176,8 +176,8 @@ def _diagnostic(text, exit_code):
                                     obj.get("canonical_status", obj.get("status", "")))
             except (ValueError, RecursionError):
                 pass
-        if re.match(r"(?:\[agy\]\s*)?(?:error:|authentication required|unauthenticated|quota|rate limit|429\b)",
-                    line, re.I):
+        diagnostic = re.sub(r"^\[agy\]\s*", "", line, flags=re.I)
+        if SIGN_IN_REQUIRED.match(diagnostic) or re.match(r"(?:error:|quota|rate limit|429\b)", diagnostic, re.I):
             return _failure(line, exit_code)
     return _failure(f"agy exited with code {exit_code}.", exit_code)
 

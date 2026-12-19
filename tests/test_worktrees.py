@@ -440,6 +440,42 @@ class GitTests(unittest.TestCase):
         self.assertTrue(self.helper.cleanup(target, keep_branch=True)["branch_kept"])
         self.assertEqual(self.git("rev-parse", "agy/trial"), self.git("rev-parse", "main"))
 
+    def test_cleanup_preserves_branch_that_moves_after_directory_removal(self):
+        target, _ = self.create()
+        self.git("commit", "--allow-empty", "-m", "another commit")
+        original = wt._Git.run
+
+        def move_branch(git, args, *rest, **kwargs):
+            self.assertNotEqual(args[:2], ["branch", "-d"])
+            result = original(git, args, *rest, **kwargs)
+            if args[:2] == ["worktree", "remove"]:
+                self.git("branch", "-f", "agy/trial", "main")
+            return result
+
+        with patch.object(wt._Git, "run", move_branch):
+            self.assertTrue(self.refused(self.helper.cleanup, target).uncertain)
+        self.assertFalse(target.exists())
+        self.assertTrue(self.helper._receipt(target).exists())
+        self.assertEqual(self.git("rev-parse", "agy/trial"), self.git("rev-parse", "main"))
+
+    def test_unfinished_create_does_not_authorize_cleanup_of_a_later_checkout(self):
+        plan = self.helper.plan(self.repo, "trial")
+        target = Path(plan["path"])
+        original = wt._Git.run
+
+        def interrupted(git, argv, *args, **kwargs):
+            if argv[:2] == ["worktree", "add"]:
+                raise BridgeError("worktree_refused", "stopped before Git")
+            return original(git, argv, *args, **kwargs)
+
+        with patch.object(wt._Git, "run", interrupted):
+            self.assertTrue(self.refused(self.helper.create, plan).uncertain)
+        self.git("worktree", "add", "-b", plan["branch"], "--", str(target), "HEAD")
+        pointer = (target / ".git").read_bytes()
+        self.refused(self.helper.cleanup, target, keep_branch=True)
+        self.assertEqual((target / ".git").read_bytes(), pointer)
+        self.assertEqual(self.git("rev-parse", plan["branch"]), self.git("rev-parse", "main"))
+
     def test_git_state_and_posix_special_files_survive_cleanup(self):
         target, _ = self.create()
         admin = Path(os.fsdecode(self.git("rev-parse", "--absolute-git-dir", cwd=target).strip()))

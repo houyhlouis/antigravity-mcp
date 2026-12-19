@@ -6,20 +6,20 @@ import os
 import re
 import sqlite3
 import sys
-import tempfile
 import time
 import uuid
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 
+from . import retention
 from .errors import BridgeError
 from .path_identity import identity_keys, path_key, same_path
 from .security import has_redaction, json_text, preview, private_dir, private_file, public_result
 
-# Version 4 adds private artifact payloads to pending_io. Older brokers treat
-# every non-schema row as stderr and must not open a database with these rows.
-SCHEMA_VERSION = 4
+# v4 protects private pending_io payloads from older stderr writers. v5 adds
+# task-bound operation receipts, durable checkout intents and deletion work.
+SCHEMA_VERSION = 5
 APPLICATION_ID = 0x41474D43
 DDL = (
     "CREATE TABLE projects(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, data TEXT NOT NULL)",
@@ -80,6 +80,10 @@ class Store:
                 expected.update(("worktree_plans", "project_artifacts"))
             if version >= 3:
                 expected.update(("pending_io", "project_aliases"))
+            if version >= 5:
+                expected.add("worktree_cleanup")
+                if "task" not in {r[1] for r in self.db.execute("PRAGMA table_info(operations)")}:
+                    raise BridgeError("state_invalid", "Missing task ownership for operation receipts")
             if (version and (application != APPLICATION_ID or not expected <= tables)) or (not version and (tables or application)):
                 raise BridgeError("state_invalid", "Unexpected database format")
             self.db.execute("PRAGMA journal_mode=WAL")
@@ -109,6 +113,11 @@ class Store:
                                     raise
                     self.db.execute("CREATE INDEX IF NOT EXISTS pending_io_due ON pending_io(retry_after)")
                     self.db.execute(f"PRAGMA application_id={APPLICATION_ID}")
+                    if version < 4:
+                        self.db.execute("PRAGMA user_version=4")
+                    for tid in retention.migrate(self.db):
+                        self.db.execute("DELETE FROM pending_io WHERE task=?", (tid,))
+                        retention.task_files(self, tid)
                     self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         except sqlite3.DatabaseError as exc:
             raise BridgeError("state_invalid", "Cannot open the Antigravity bridge database") from exc
@@ -214,19 +223,24 @@ class Store:
             session=excluded.session,status=excluded.status,data=excluded.data""",
             (task["task_id"], task["session_id"], task["status"], task["created_at"], json_text(task)))
 
-    def unregister_project(self, project_id):
-        checkout_id = self.one("SELECT data FROM projects WHERE id=?", project_id).get("checkout_id")
-        digests = [r[0] for r in self.db.execute("SELECT digest FROM project_artifacts WHERE project=?", (project_id,))]
+    def unregister_project(self, project_id, checkout_id):
         with self.atomic():
+            project = self.one("SELECT data FROM projects WHERE id=?", project_id)
+            if not checkout_id or checkout_id != project.get("checkout_id"):
+                raise BridgeError("state_conflict", "This worktree registration has changed")
+            digests = [r[0] for r in self.db.execute("SELECT digest FROM project_artifacts WHERE project=?", (project_id,))]
+            aliases = {r[0] for r in self.db.execute("SELECT alias FROM project_aliases WHERE project=?", (project_id,))}
             # Existing task records keep access after cleanup. A subsequently
             # recreated checkout at the same path starts with fresh artifacts.
             for task in self.rows("SELECT data FROM tasks"):
-                if task["project_id"] == project_id and (task.get("worktree") or {}).get("checkout_id") == checkout_id:
+                if ((task["project_id"] == project_id or task["project_id"] in aliases)
+                        and (task.get("worktree") or {}).get("checkout_id") == checkout_id):
                     self.db.executemany("INSERT OR IGNORE INTO artifacts VALUES(?,?)",
                                         ((task["task_id"], digest) for digest in digests))
             self.db.execute("DELETE FROM project_artifacts WHERE project=?", (project_id,))
             self.db.execute("DELETE FROM projects WHERE id=?", (project_id,))
-        self.prune_artifacts(digests)
+            retention.artifacts(self, checkout_id, digests)
+        retention.drain(self, checkout_id)
 
     def task(self, task_id):
         return self.one("SELECT data FROM tasks WHERE id=?", task_id)
@@ -312,7 +326,9 @@ class Store:
             row = self.db.execute("SELECT * FROM operations WHERE id=?", (key,)).fetchone()
             if row is None:
                 ids = {"task_id": args["task_id"]} if "task_id" in args else {}
-                self.db.execute("INSERT INTO operations VALUES(?,?,?,'uncertain',?)", (key, tool, digest, json_text({"ids": ids})))
+                owner = args.get("task_id") if tool in retention.TASK_TOOLS else None
+                self.db.execute("INSERT INTO operations(id,tool,fingerprint,status,result,task) VALUES(?,?,?,'uncertain',?,?)",
+                                (key, tool, digest, json_text({"ids": ids}), owner))
                 return None
             if row["tool"] != tool or row["fingerprint"] != digest:
                 raise BridgeError("operation_conflict", "The operation key belongs to a different call", ids={"operation_id": key})
@@ -324,12 +340,23 @@ class Store:
                                   **({"settings_receipt": settings, "next_steps": detail.get("next_steps", [])}
                                      if settings else {}))
             value = json.loads(row["result"])
-            if row["status"] != "done":
+            if row["status"] not in ("done", "forgotten"):
                 raise BridgeError.from_dict(value)
             return value
 
-    def finish(self, key, status, result):
-        self.db.execute("UPDATE operations SET status=?,result=? WHERE id=?", (status, json_text(result), key))
+    def finish(self, key, status, result, *, owner=None):
+        # A start may still be returning its snapshot when the task is
+        # forgotten. Its late reply must never undo the committed tombstone.
+        changed = self.db.execute("""UPDATE operations SET status=?,result=?,task=coalesce(task,?)
+            WHERE id=? AND status='uncertain'""", (status, json_text(result), owner, key))
+        if not changed.rowcount:
+            records = self.rows("SELECT result FROM operations WHERE id=? AND status IN ('done','forgotten')", key)
+            if records:
+                return records[0]
+
+    def forgotten(self, key):
+        records = self.rows("SELECT result FROM operations WHERE id=? AND status='forgotten'", key)
+        return records[0] if records else None
 
     @staticmethod
     def artifact_info(data):
@@ -351,22 +378,28 @@ class Store:
         info = self.artifact_info(data)
         digest = info["artifact_id"]
         path = self.directory / "artifacts" / digest
+        # Reserve ownership before publishing bytes. A late patch cannot
+        # resurrect an artifact after its task's foreign key has gone.
+        with self.atomic():
+            if task_id is not None:
+                if not self.db.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                    raise BridgeError("not_found", "No matching local task")
+                self.db.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?)", (task_id, digest))
+            if project_id is not None:
+                self.db.execute("INSERT OR IGNORE INTO project_artifacts VALUES(?,?)", (project_id, digest))
         if path.exists():
             with os.fdopen(private_file(path, os.O_RDONLY), "rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                     raise BridgeError("state_invalid", "Stored artifact does not match its SHA-256")
         else:
-            fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".artifact-")
+            temporary = path.parent / f".artifact-{digest}.pending"
+            fd = private_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
             try:
                 with os.fdopen(fd, "wb") as out:
                     out.write(data)
                 os.replace(temporary, path)
             finally:
-                Path(temporary).unlink(missing_ok=True)
-        if task_id is not None:
-            self.db.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?)", (task_id, digest))
-        if project_id is not None:
-            self.db.execute("INSERT OR IGNORE INTO project_artifacts VALUES(?,?)", (project_id, digest))
+                temporary.unlink(missing_ok=True)
         return info
 
     def artifact_path(self, task_id, digest):
@@ -394,19 +427,16 @@ class Store:
         return {"artifact_id": digest, "sha256": digest, "encoding": encoding, "offset": offset, "content": text[offset:end],
                 "total_chars": len(text), "next_offset": end if end < len(text) else None}
 
-    def forget(self, task_id):
+    def forget(self, task_id, *, failed_import=False):
         with self.atomic():
-            self.db.execute("DELETE FROM pending_io WHERE task=? AND (kind='stderr' OR kind GLOB 'artifact:*')",
-                            (task_id,))
             digests = [r[0] for r in self.db.execute("SELECT digest FROM artifacts WHERE task=?", (task_id,))]
+            self.db.execute("DELETE FROM pending_io WHERE task=? AND kind NOT GLOB 'delete:*'", (task_id,))
             self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
-        self.prune_artifacts(digests)
-
-    def prune_artifacts(self, digests):
-        for digest in digests:
-            if not self.db.execute("SELECT 1 FROM artifacts WHERE digest=? UNION ALL SELECT 1 FROM project_artifacts WHERE digest=?",
-                                   (digest, digest)).fetchone():
-                (self.directory / "artifacts" / digest).unlink(missing_ok=True)
+            result = None if failed_import else retention.tombstone(self.db, task_id)
+            retention.artifacts(self, task_id, digests)
+            retention.task_files(self, task_id)
+        retention.drain(self, task_id)
+        return result
 
 
 def encoded_content(data):

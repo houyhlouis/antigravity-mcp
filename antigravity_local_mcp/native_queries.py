@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import NamedTuple
 
+from . import __version__
 from .agy_cli import AgyCli, HEADLESS_CONTINUATION, resolve_agy, stable_since
 from .errors import BridgeError
 from .prompts import EFFORTS
@@ -117,7 +118,9 @@ class NativeQueries:
         executable, cli, installation = self._probe(include_help=True)
         sign_in = cli.sign_in_state()
         executable.verify(self.config)
-        return {**installation, "signed_in": sign_in["signed_in"], "sign_in_reason": sign_in["reason"]}
+        ready = installation["compatibility"] != "unsupported" and installation["acp_available"]
+        return {**installation, "bridge_version": __version__, "agy_version": installation["version"],
+                "installation_ready": ready, "signed_in": sign_in["signed_in"], "sign_in_reason": sign_in["reason"]}
 
     def query(self, name, cwd=None, refresh=False):
         cli = self.get_client()
