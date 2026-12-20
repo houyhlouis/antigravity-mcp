@@ -4,7 +4,7 @@
 
 All notable changes to this project are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
-## 0.2.0 (Unreleased)
+## 0.2.0
 
 The bridge preserves the 23 tool names, selector defaults, all four MCP revisions, request and operation aliases, the version 1 result envelope and the existing safety defaults.
 
