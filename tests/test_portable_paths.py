@@ -16,7 +16,7 @@ from antigravity_local_mcp import authority, config, engine_acp, path_identity a
 from antigravity_local_mcp.errors import BridgeError
 from antigravity_local_mcp.invocation import operator_command, review_step
 from antigravity_local_mcp.store import Store
-from tests.helpers import Files, Harness
+from tests.helpers import Files, Harness, ROOT
 
 
 class SpellingTests(unittest.TestCase):
@@ -114,19 +114,23 @@ class SpellingTests(unittest.TestCase):
     def test_operator_command_quotes_console_module_and_config(self):
         with patch.object(sys, "platform", "linux"), patch.object(sys, "argv", ["server.py"]), \
              patch.object(sys, "executable", "/python dir/python 3"):
-            conf = config.Config(Path("/path with space/it's.toml"), Path("/tmp/state"))
+            conf = config.Config(PurePosixPath("/path with space/it's.toml"), PurePosixPath("/tmp/state"))
             self.assertEqual(shlex.split(operator_command(conf, "review", "abc")),
-                             [sys.executable, "-m", "antigravity_local_mcp", "--config", str(conf.path), "review", "abc"])
+                             [sys.executable, str(ROOT / "server.py"), "--config", str(conf.path), "review", "abc"])
             self.assertIn(operator_command(conf, "review", "abc"), authority.human_required("abc", config=conf).next_steps[0])
             with patch.object(sys, "argv", ["/installed path/antigravity-local-mcp"]):
                 self.assertEqual(shlex.split(operator_command(None, "stop")), [sys.argv[0], "stop"])
-        with patch.object(sys, "platform", "win32"), patch.object(sys, "argv", ["server.py"]), \
-             patch.object(sys, "executable", r"C:\Python Here\python.exe"):
+        with patch.object(sys, "platform", "win32"), patch.object(sys, "argv", ["__main__.py"]), \
+             patch.object(sys, "executable", r"C:\Python Here\python.exe"), patch.object(Path, "is_file", return_value=False):
             conf = config.Config(PureWindowsPath(r"C:\User Info\o'brien & co.toml"), PureWindowsPath(r"C:\State"))
             cmd = operator_command(conf, "stop")
             self.assertTrue(cmd.startswith(r"& 'C:\Python Here\python.exe' '-m' 'antigravity_local_mcp'"))
             self.assertIn(r"'--config' 'C:\User Info\o''brien & co.toml'", cmd)
             self.assertIn("PowerShell", review_step(conf, "one"))
+            for suffix in ("", ".exe"):
+                with patch.object(sys, "argv", [r"C:\Program Files\antigravity-local-mcp" + suffix]):
+                    self.assertEqual(operator_command(None, "stop"),
+                                     r"& 'C:\Program Files\antigravity-local-mcp.exe' 'stop'")
 
     def test_posix_spelling_on_a_windows_host(self):
         # Win32 3.13+ treats a single leading slash as rooted, not absolute.

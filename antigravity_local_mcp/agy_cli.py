@@ -13,18 +13,22 @@ import threading
 import time
 from pathlib import Path
 
-from antigravity_local_mcp.errors import BridgeError, RedactedText
+from antigravity_local_mcp.errors import BridgeError, RedactedText, SIGN_IN_REQUIRED
 from .path_identity import within
 from .platforms import kill_owned_group
 
 
 MIN_AGY_VERSION = (1, 5, 0)
+HEADLESS_CONTINUATION = (1, 5, 20)
+ACP_LOAD_FIX = (1, 5, 15)
 TESTED_AGY_VERSIONS = ("1.5.13",)
 _COMMANDS = {"/usage", "/credits", "/model", "/effort", "/skills"}
 _ACP_FLAGS = {"--add-dir", "--agent", "--sandbox", "--disable-telemetry"}
 _LIMIT = 8 << 20
 _SIGN_IN = "Run agy in a terminal on this machine as the same OS account to sign in."
-_VERSION = re.compile(r"(?<![\w.])v?(\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?)(?![\w.])")
+_NUMBER = r"(?:0|[1-9][0-9]{0,8})"
+_SUFFIX = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+_VERSION = re.compile(rf"(?<![\w.+-])v?({_NUMBER}\.{_NUMBER}\.{_NUMBER}(?:-{_SUFFIX})?(?:\+{_SUFFIX})?)(?![\w.+-])")
 _EMAIL = r"(?<![\w.%+-])[\w.%+-]+@[\w.-]+\.[\w-]+"
 _SECRET = re.compile(
     r"-----BEGIN [^\n]*?PRIVATE KEY-----.*?(?:-----END [^\n]*?PRIVATE KEY-----|\Z)"
@@ -116,9 +120,18 @@ def agy_argv(path) -> list[str]:
     return [path]
 
 
+def stable_since(version, minimum):
+    """A prerelease cannot establish that an upstream fix has shipped."""
+    if not version:
+        return False
+    release = version.split("+", 1)[0]
+    return "-" not in release and tuple(map(int, release.split("."))) >= minimum
+
+
 def compatibility(version_text) -> dict:
-    match = _VERSION.search(version_text) if isinstance(version_text, str) else None
-    version = match.group(1) if match else None
+    matches = _VERSION.finditer(version_text if isinstance(version_text, str) else "")
+    match = next(matches, None)
+    version = match.group(1) if match and not next(matches, None) else None
     if version is None:
         status, reason = "unsupported", "The CLI did not report a recognizable version."
     elif version in TESTED_AGY_VERSIONS:
@@ -139,7 +152,7 @@ def _failure(message, native_code=None, status=""):
     markers = f"{message} {status} {native_code}"
     if native_code == -32602:
         code = "native_rejected"
-    elif re.search(r"authentication required|not signed in|unauthenticated", markers, re.I):
+    elif SIGN_IN_REQUIRED.search(markers):
         code = "not_signed_in"
     elif re.search(r"RESOURCE_EXHAUSTED|\bquota\b|weekly limit|spend cap", markers, re.I):
         code = "quota_exhausted"
@@ -163,8 +176,8 @@ def _diagnostic(text, exit_code):
                                     obj.get("canonical_status", obj.get("status", "")))
             except (ValueError, RecursionError):
                 pass
-        if re.match(r"(?:\[agy\]\s*)?(?:error:|authentication required|unauthenticated|quota|rate limit|429\b)",
-                    line, re.I):
+        diagnostic = re.sub(r"^\[agy\]\s*", "", line, flags=re.I)
+        if SIGN_IN_REQUIRED.match(diagnostic) or re.match(r"(?:error:|quota|rate limit|429\b)", diagnostic, re.I):
             return _failure(line, exit_code)
     return _failure(f"agy exited with code {exit_code}.", exit_code)
 

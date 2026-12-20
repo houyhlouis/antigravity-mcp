@@ -24,7 +24,7 @@ class ReviewTest(Harness):
         return self.service.answer(req, args["response"], method)
 
     @contextmanager
-    def review_client(self, version, response, capabilities=None):
+    def review_client(self, version, response, capabilities=None, *, error=None):
         adapter = MCP(self.config)
         adapter.version = version
         adapter.capabilities = {"elicitation": {}} if capabilities is None else capabilities
@@ -32,7 +32,8 @@ class ReviewTest(Harness):
         def reply(**msg):
             self.assertEqual(msg["method"], "elicitation/create")
             forms.append(msg["params"])
-            adapter.pending_ui[msg["id"]].set_result({"result": response})
+            message = {"result": response} if error is None else {"error": error}
+            adapter.pending_ui[msg["id"]].set_result(message)
         with patch("antigravity_local_mcp.mcp.rpc", self.exchange), patch.object(adapter, "write", reply):
             yield adapter, forms
 
@@ -75,6 +76,38 @@ class ReviewTest(Harness):
             result = await adapter.review(rid)
         self.assertEqual(result["decision"]["by"], "human_client")
         self.assertEqual(result["decision"]["option_id"], "allow")
+
+    async def test_unavailable_and_invalid_forms_never_answer(self):
+        _, req = await self.pending("#fake:permission")
+        rid = req["request_id"]
+        for version in ("2025-06-18", "2025-11-25"):
+            for code in (-32601, -32602, -32603):
+                error = {"code": code, "message": "private client detail"}
+                with self.subTest(version=version, code=code), \
+                        self.review_client(version, None, error=error) as (adapter, forms):
+                    with self.assertRaises(BridgeError) as caught:
+                        await adapter.review(rid)
+                    self.assertEqual(caught.exception.code, "human_review_required")
+                    self.assertEqual(caught.exception.ids, {"pending_request_id": rid})
+                    self.assertEqual(caught.exception.next_steps, [review_step(self.config, rid)])
+                    self.assertNotIn("private client detail", str(caught.exception.to_dict()))
+                    self.assertEqual(len(forms), 1)
+                    self.assertEqual(adapter.pending_ui, {})
+            with self.review_client(version, None, error={"message": "missing code"}) as (adapter, _), \
+                    self.assert_code("invalid_response"):
+                await adapter.review(rid)
+            for malformed in (None, {}, [], {"action": "unknown"}, {"action": "accept"}):
+                with self.subTest(version=version, malformed=malformed), \
+                        self.review_client(version, malformed) as (adapter, _), self.assert_code("invalid_response"):
+                    await adapter.review(rid)
+                self.assertEqual(adapter.pending_ui, {})
+            with self.review_client(version, {"action": "cancel"}) as (adapter, _):
+                with patch("antigravity_local_mcp.mcp.asyncio.wait_for", side_effect=TimeoutError) as wait:
+                    self.assertEqual(await adapter.review(rid), {"request_id": rid, "answered": False})
+                self.assertEqual(wait.await_args.args[1], 300)
+                self.assertEqual(adapter.pending_ui, {})
+            self.assertEqual(self.service.pending_request(rid)["status"], "pending")
+            self.assertEqual(self.native_answers(), [])
 
     async def test_permission_form_round_trips_by_revision(self):
         legacy = {"enum": ["deny", "allow"], "enumNames": ["Deny", "Allow once"]}

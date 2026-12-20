@@ -255,6 +255,15 @@ def main(argv):
         return 2
     if "--settings" in options and options["--settings"] != '{"agentMode":""}':
         return 2
+    # Synthetic boundary profiles, based on the 1.5.20 release notes.
+    # A missing ID fails before a turn can be accepted. The log marker and
+    # exit code are test instrumentation, not a captured Google diagnostic.
+    if (os.getenv("FAKE_AGY_VERSION") in {"1.5.20", "1.5.21"} and "--conversation" in options
+            and (folder := os.getenv("FAKE_AGY_HISTORY"))):
+        cid = options["--conversation"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", cid) or not (Path(folder) / cid).is_file():
+            _log({"rejected_conversation": cid})
+            return 1
     interrupted = threading.Event()
     signals = [signal.SIGINT]
     if sys.platform == "win32":

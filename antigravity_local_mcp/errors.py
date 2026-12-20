@@ -3,6 +3,11 @@
 Every refusal or failure that reaches the MCP client carries a stable ``code``
 from ``CODES``. Decide what to do from the code, never from the message text.
 """
+import re
+
+
+SIGN_IN_REQUIRED = re.compile(
+    r"\b(?:unauthenticated|not signed in|(?:authentication|sign[- ]in) (?:is )?required)\b", re.IGNORECASE)
 
 CODES = {
     # Problems with the call
@@ -35,6 +40,7 @@ CODES = {
     # Installation and stored data
     "agy_not_found": "The Antigravity CLI executable was not found",
     "agy_unsupported": "The installed Antigravity CLI is too old or lacks ACP",
+    "unsafe_headless_continuation": "The CLI cannot guarantee headless conversation identity",
     "broker_identity_mismatch": "A broker from a different version or configuration is running",
     "state_newer_schema": "The state database was written by a newer version",
     "state_invalid": "Stored data failed a consistency check",
@@ -88,7 +94,7 @@ def native_error(error):
     message = redact(str(error.get("message", "Antigravity rejected the request")))
     folded = message.casefold()
     steps = []
-    if native == -32000 and "authenticat" in folded:
+    if native == -32000 and ("authenticat" in folded or SIGN_IN_REQUIRED.search(message)):
         code = "not_signed_in"
         steps = ["Run agy in a terminal on this machine as the same OS account and sign in.",
                  "Over SSH, sign in interactively with agy acp --login as that same account."]

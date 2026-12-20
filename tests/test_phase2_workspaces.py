@@ -3,14 +3,17 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import threading
 from pathlib import Path
 from unittest.mock import patch
 
-from antigravity_local_mcp import cli
+from antigravity_local_mcp import cli, lifecycle, worktrees
 from antigravity_local_mcp.errors import BridgeError
+from antigravity_local_mcp.security import private_file
+from antigravity_local_mcp.service import Service
 from antigravity_local_mcp.store import SCHEMA_VERSION, Store
 from tests.fake_agy_headless import _test_env
 from tests.helpers import Harness, key
@@ -50,6 +53,210 @@ class WorkspaceTests(Harness):
     async def make(self, name):
         plan = await self.worktree("plan", repo=str(self.work), name=name)
         return await self.worktree("create", plan_id=plan["plan_id"])
+
+    async def restart(self):
+        await self.service.close()
+        self.store.close()
+        self.store = Store(self.config.state_dir)
+        self.addCleanup(self.store.close)
+        self.service = Service(self.config, self.store)
+        self.addAsyncCleanup(self.service.close)
+
+    async def test_intent_must_commit_before_git_and_missing_checkout_uses_original_receipt(self):
+        p = await self.make("reserved")
+        pid, target = p["project_id"], Path(p["path"])
+        receipt = self.service.workspaces.helper._receipt(target)
+        self.store.db.execute("""CREATE TEMP TRIGGER refuse_intent BEFORE INSERT ON worktree_cleanup
+            BEGIN SELECT RAISE(ABORT, 'unwritable'); END""")
+        with patch.object(worktrees._Git, "run", side_effect=AssertionError("unexpected Git")):
+            with self.assert_code("state_invalid"):
+                await self.worktree("cleanup", project_id=pid, request_id="failed")
+        self.assertTrue(target.exists())
+        self.assertTrue(receipt.exists())
+        self.assertFalse(self.store.db.execute("SELECT 1 FROM worktree_cleanup").fetchone())
+        await self.restart()
+        with self.assert_code("state_invalid"):
+            await self.worktree("cleanup", project_id=pid, request_id="failed")
+        self.git("worktree", "remove", "--", str(target))
+        inspected = await self.worktree("inspect", path=str(target))
+        self.assertFalse(inspected["directory_exists"])
+        self.assertEqual(inspected["project_id"], pid)
+        with self.assert_code("worktree_refused"):
+            await self.worktree("cleanup", project_id=pid)
+        cleared = await self.worktree("cleanup", project_id=pid, keep_branch=True)
+        self.assertEqual((cleared["removed"], cleared["branch_kept"]), (False, True))
+        self.assertEqual(self.git("rev-parse", p["branch"]), self.git("rev-parse", "main"))
+        self.assertFalse(receipt.exists())
+
+    async def test_alias_cleanup_keeps_task_handoffs_and_retires_project_only_blob(self):
+        p = await self.make("alias")
+        alias = key()
+        self.store.db.execute("INSERT INTO project_aliases VALUES(?,?)", (alias, p["project_id"]))
+        self.assertEqual((await self.worktree("inspect", project_id=alias))["project_id"], p["project_id"])
+        t = lifecycle.new_task(p, {}, [])
+        lifecycle.closed(t)
+        self.store.save_task(t)
+        tid = t["task_id"]
+        original = await self.worktree("handoff", task_id=tid)
+        by_project = self.store.artifact(None, b"project history", project_id=p["project_id"])["artifact_id"]
+        self.assertTrue(original["artifact_id"])
+        for selector in ({"task_id": tid}, {"path": p["path"]}):
+            with self.assert_code("invalid_arguments"):
+                await self.worktree("cleanup", **selector)
+        cleaned = await self.call("worktrees", action="cleanup", project_id=alias, operation_id="clean")
+        self.assertEqual(cleaned["project_id"], p["project_id"])
+        await self.restart()
+        self.assertEqual(await self.worktree("cleanup", project_id=alias, request_id="clean"), cleaned)
+        with self.assert_code("operation_conflict"):
+            await self.worktree("cleanup", project_id=p["project_id"], request_id="clean")
+        with self.assert_code("not_found"):
+            await self.worktree("inspect", project_id=alias)
+        with self.assert_code("state_conflict"):
+            await self.worktree("handoff", task_id=tid)
+        page = await self.call("get", view="artifact", task_id=tid, artifact_id=by_project)
+        self.assertEqual(page["content"], "project history")
+        await self.control("close", tid, action="forget")
+        self.assertEqual(await self.worktree("cleanup", project_id=alias, request_id="clean"), cleaned)
+        for digest in (original["artifact_id"], by_project):
+            self.assertFalse((self.store.directory / "artifacts" / digest).exists())
+        q = await self.make("no-task")
+        digest = self.store.artifact(None, b"separate", project_id=q["project_id"])["artifact_id"]
+        await self.worktree("cleanup", project_id=q["project_id"])
+        self.assertFalse((self.store.directory / "artifacts" / digest).exists())
+
+    async def test_missing_completion_marker_reconciles_without_replaying_removal(self):
+        p = await self.make("interrupted")
+        helper = self.service.workspaces.helper
+        write = helper._write
+        receipt = helper._receipt(Path(p["path"]))
+        args = {"project_id": p["project_id"], "request_id": "cleanup"}
+
+        def interrupted(target, record, *args, **kwargs):
+            if record.get("cleanup", {}).get("complete"):
+                raise PermissionError("completion marker unavailable")
+            return write(target, record, *args, **kwargs)
+
+        with patch.object(helper, "_write", interrupted), self.assertRaises(BridgeError) as caught:
+            await self.worktree("cleanup", **args)
+        self.assertTrue(caught.exception.uncertain)
+        self.assertFalse(Path(p["path"]).exists())
+        self.assertFalse(self.git("branch", "--list", p["branch"]))
+        self.assertFalse(json.loads(receipt.read_bytes())["cleanup"]["complete"])
+        await self.restart()
+        run = worktrees._Git.run
+
+        def read_only(git, argv, *args, **kwargs):
+            self.assertNotIn(argv[:2], (["worktree", "remove"], ["branch", "-d"]))
+            return run(git, argv, *args, **kwargs)
+
+        unlink = Path.unlink
+
+        def held(path, *args, **kwargs):
+            if path == receipt:
+                raise PermissionError("receipt busy")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(worktrees._Git, "run", read_only), patch.object(Path, "unlink", held):
+            replay = await self.worktree("cleanup", **args)
+            with self.assert_code("worktree_refused"):
+                await self.worktree("inspect", path=p["path"])
+        self.assertEqual((replay["removed"], replay["branch_kept"]), (True, False))
+        self.assertTrue(json.loads(receipt.read_bytes())["cleanup"]["complete"])
+        self.store.db.execute("UPDATE pending_io SET retry_after=0")
+        self.service.files.retry()
+        self.assertFalse(receipt.exists())
+        with self.assert_code("not_found"):
+            await self.worktree("inspect", project_id=p["project_id"])
+
+    async def test_branch_failure_needs_explicit_keep_and_preserves_subsequent_commits(self):
+        p = await self.make("remaining")
+        target, pid = Path(p["path"]), p["project_id"]
+        receipt = self.service.workspaces.helper._receipt(target)
+        run = worktrees._Git.run
+
+        def preserve(git, argv, *args, **kwargs):
+            if argv[:2] == ["branch", "-d"]:
+                raise BridgeError("worktree_refused", "interrupted branch deletion")
+            return run(git, argv, *args, **kwargs)
+
+        with patch.object(worktrees._Git, "run", preserve), self.assertRaises(BridgeError) as caught:
+            await self.worktree("cleanup", project_id=pid, request_id="original")
+        self.assertTrue(caught.exception.uncertain)
+        self.assertTrue(caught.exception.next_steps)
+        self.assertFalse(target.exists())
+        self.assertTrue(receipt.exists())
+        self.git("commit", "--allow-empty", "-m", "new work")
+        self.git("branch", "-f", p["branch"], "HEAD")
+        await self.restart()
+        with self.assert_code("operation_uncertain"):
+            await self.worktree("cleanup", project_id=pid, request_id="original")
+        info = await self.worktree("inspect", path=str(target))
+        self.assertFalse(info["directory_exists"])
+        self.assertEqual(info["commits_ahead"], 1)
+        with self.assert_code("worktree_refused"):
+            await self.worktree("cleanup", project_id=pid)
+        result = await self.worktree("cleanup", project_id=pid, keep_branch=True)
+        self.assertEqual((result["removed"], result["branch_kept"]), (False, True))
+        self.assertEqual(self.git("rev-parse", p["branch"]), self.git("rev-parse", "main"))
+        self.assertFalse(receipt.exists())
+
+    async def test_repeated_sqlite_abort_keeps_same_key_and_clean_replacement_safe(self):
+        p = await self.make("reused")
+        pid, target = p["project_id"], Path(p["path"])
+        receipt = self.service.workspaces.helper._receipt(target)
+        self.store.db.execute("""CREATE TEMP TRIGGER refuse_completion BEFORE UPDATE ON operations
+            WHEN NEW.id='remove' AND NEW.status='done' BEGIN SELECT RAISE(ABORT, 'no completion'); END""")
+        with self.assert_code("operation_uncertain"):
+            await self.worktree("cleanup", project_id=pid, request_id="remove")
+        self.assertFalse(target.exists())
+        self.assertFalse(self.git("branch", "--list", p["branch"]))
+        self.git("worktree", "add", "-b", p["branch"], "--", str(target), "HEAD")
+        self.assertEqual(self.git("status", "--porcelain", cwd=target), b"")
+        before = self.git("worktree", "list", "--porcelain")
+        pointer, proof = (target / ".git").read_bytes(), receipt.read_bytes()
+        with patch.object(worktrees._Git, "run", side_effect=AssertionError("must not act on replacement")):
+            with self.assert_code("operation_uncertain"):
+                await self.worktree("cleanup", project_id=pid, request_id="remove")
+            with self.assert_code("worktree_refused"):
+                await self.worktree("cleanup", project_id=pid, request_id="fresh")
+            self.assertEqual(self.store.db.execute("SELECT operation FROM worktree_cleanup").fetchone()[0], "remove")
+            self.assertEqual(receipt.read_bytes(), proof)
+            self.store.db.execute("DROP TRIGGER refuse_completion")
+            result = await self.worktree("cleanup", project_id=pid, request_id="remove")
+            self.assertEqual((result["removed"], result["branch_kept"]), (True, False))
+        self.assertFalse(receipt.exists())
+        self.assertEqual((target / ".git").read_bytes(), pointer)
+        self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
+        self.assertEqual(self.git("rev-parse", p["branch"]), self.git("rev-parse", "main"))
+
+    async def test_deferred_receipt_deletion_ignores_replacement_of_same_name(self):
+        p = await self.make("generation")
+        pid = p["project_id"]
+        receipt = self.service.workspaces.helper._receipt(Path(p["path"]))
+        unlink = Path.unlink
+
+        def held(path, *args, **kwargs):
+            if path == receipt:
+                self.assertFalse(self.store.db.in_transaction)
+                self.assertFalse(self.store.db.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone())
+                raise PermissionError("private receipt busy")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", held):
+            result = await self.worktree("cleanup", project_id=pid, request_id="first")
+        self.assertTrue(receipt.exists())
+        self.assertEqual(self.store.db.execute("SELECT kind FROM pending_io").fetchone()[0], "delete:worktrees")
+        with self.assert_code("worktree_refused"):
+            await self.worktree("inspect", path=p["path"])
+        new = receipt.with_suffix(".replacement")
+        with os.fdopen(private_file(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as f:
+            f.write(receipt.read_bytes())
+        os.replace(new, receipt)
+        self.store.db.execute("UPDATE pending_io SET retry_after=0")
+        await self.restart()
+        self.assertTrue(receipt.exists())
+        self.assertFalse(self.store.db.execute("SELECT 1 FROM pending_io").fetchone())
+        self.assertEqual(await self.worktree("cleanup", project_id=pid, request_id="first"), result)
 
     async def test_handoff_and_binary_artifact_preserve_original_bytes(self):
         p = await self.make("topic")
@@ -261,9 +468,21 @@ class FallbackTests(Harness):
         self.assertEqual(migrated.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
 
     async def test_observed_edits_form_an_exact_patch_but_previews_are_marked(self):
-        # Explicitly exercise the no-repository branch. The default fixture root
-        # can itself be inside the source checkout on CI.
-        t = await self.start("#fake:steer-wait")
+        from antigravity_local_mcp.events import Journal
+
+        # The fixture writes its first chunk on a different thread. Process it
+        # before the edit so cancellation cannot turn it into background work.
+        ready = asyncio.Event()
+        chunk = Journal.chunk
+
+        def observe(journal, kind, text):
+            chunk(journal, kind, text)
+            if kind == "message" and text == "Original ":
+                ready.set()
+
+        with patch.object(Journal, "chunk", observe):
+            t = await self.start("#fake:steer-wait")
+            await asyncio.wait_for(ready.wait(), 5)
         tid = t["task_id"]
         journal = self.service.sessions[tid].journal
         exact = "contact maintainer@corp.dev\npassword = fake-secret\n"
@@ -271,10 +490,19 @@ class FallbackTests(Harness):
                         "status": "completed", "content": [{"type": "diff", "path": str(self.work/"note"), "newText": exact}]})
         journal.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": exact}})
         await self.control("interrupt", tid, expected_turn_id="turn-1")
-        await self.wait_for(tid, "interrupted")
-        message = next(e for e in (await self.call("events", task_id=tid))["events"] if e["kind"] == "message")
+        state = await self.wait_for(tid, "interrupted", activity="none", claims=[])
+        page = await self.call("events", task_id=tid)
+        messages = [e for e in page["events"] if e["kind"] == "message"]
+        self.assertEqual(len(messages), 2)
+        initial, message = messages
+        self.assertEqual(initial["data"]["text"], "Original ")
         self.assertTrue(message["data"]["redacted"])
         self.assertNotIn("fake-secret", message["data"]["text"])
+        self.assertEqual(message["data"]["text"], "contact [REDACTED]\n[REDACTED]\n")
+        for public in (state, page, await self.call("history", task_id=tid), await self.call("list")):
+            self.assertNotIn("maintainer@corp.dev", json.dumps(public))
+            self.assertNotIn("fake-secret", json.dumps(public))
+        # The default fixture root can itself be inside the source checkout on CI.
         with patch.object(self.service.workspaces, "protected_location", return_value=None):
             result = await self.call("diff", task_id=tid, turn_id="turn-1")
         self.assertEqual(result["source"], "acp")

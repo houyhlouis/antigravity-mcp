@@ -1,0 +1,176 @@
+{
+  "commit": "83c901e9641b27ab2b469aefc6d6e1947a98ac91",
+  "catalog_sha256": "d325d9124a84d3b58dc4a851541c11932c4ee4ab9a3fcbb2f2893f935791b31f",
+  "routing_sha256": "3bd6e2267e13f9c29fcccaf601c8a71941beec474c5166ce8a36ba6586b67d18",
+  "choices_sha256": "8b34bb2601bc01987c3316ff0fdb8a688aebf414ae818fbdddb39de75f68d86c",
+  "cli_version": "1.5.21",
+  "acp_agent_info": {"name": "Antigravity ACP Server", "version": "1.5.13"},
+  "receipts": [
+    {"id": "q26", "name": "agy_capabilities", "arguments": {"task_id": "t-shop"}, "ok": true, "result_version": 1},
+    {"id": "q03", "name": "agy_list", "arguments": {"include_archived": true}, "ok": true, "result_version": 1},
+    {"id": "q04", "name": "agy_projects", "arguments": {"action": "list"}, "ok": true, "result_version": 1},
+    {
+      "id": "q20",
+      "name": "agy_worktrees",
+      "arguments": {"action": "create", "plan_id": "plan-cart", "request_id": "op-1"},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q27",
+      "name": "agy_send",
+      "arguments": {
+        "task_id": "t-shop",
+        "request_id": "op-1",
+        "prompt": "Skip refunds.",
+        "steer": true,
+        "expected_turn_id": "turn-2"
+      },
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q33",
+      "name": "agy_worktrees",
+      "arguments": {"action": "handoff", "task_id": "t-shop"},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q24",
+      "name": "agy_interrupt",
+      "arguments": {"task_id": "t-shop", "request_id": "op-1", "expected_turn_id": "turn-2"},
+      "ok": true,
+      "result_version": 1
+    },
+    {"id": "q31", "name": "agy_requests", "arguments": {}, "ok": true, "result_version": 1},
+    {"id": "q29", "name": "agy_requests", "arguments": {"task_id": "t-shop"}, "ok": true, "result_version": 1},
+    {
+      "id": "q23",
+      "name": "agy_close",
+      "arguments": {"task_id": "t-shop", "request_id": "op-1", "action": "close"},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q02",
+      "name": "agy_resume",
+      "arguments": {"task_id": "t-shop", "request_id": "op-1"},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q14",
+      "name": "agy_diff",
+      "arguments": {"task_id": "t-shop", "format": "patch"},
+      "ok": true,
+      "result_version": 1
+    },
+    {"id": "q21", "name": "agy_models", "arguments": {}, "ok": true, "result_version": 1},
+    {
+      "id": "q09",
+      "name": "agy_review_request",
+      "arguments": {"request_id": "r-build"},
+      "ok": true,
+      "result_version": 1
+    },
+    {"id": "q18", "name": "agy_capabilities", "arguments": {"task_id": "t-shop"}, "ok": true, "result_version": 1},
+    {
+      "id": "q25",
+      "name": "agy_history",
+      "arguments": {"task_id": "t-shop", "limit": 3},
+      "ok": true,
+      "result_version": 1
+    },
+    {"id": "q13", "name": "agy_agents", "arguments": {}, "ok": true, "result_version": 1},
+    {
+      "id": "q30",
+      "name": "agy_settings",
+      "arguments": {"task_id": "t-shop", "request_id": "op-1", "mode": "plan"},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q11",
+      "name": "agy_send",
+      "arguments": {"task_id": "t-shop", "request_id": "op-1", "prompt": "Cover refunds too."},
+      "ok": true,
+      "result_version": 1
+    },
+    {"id": "q12", "name": "agy_history", "arguments": {"task_id": "t-shop"}, "ok": true, "result_version": 1},
+    {"id": "q06", "name": "agy_list", "arguments": {}, "ok": true, "result_version": 1},
+    {
+      "id": "q19",
+      "name": "agy_respond",
+      "arguments": {"request_id": "r-build", "response": {"decision": "deny"}},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q22",
+      "name": "agy_diff",
+      "arguments": {"task_id": "t-shop", "format": "stat"},
+      "ok": true,
+      "result_version": 1
+    },
+    {"id": "q07", "name": "agy_skills", "arguments": {"project_id": "p-shop"}, "ok": true, "result_version": 1},
+    {"id": "q34", "name": "agy_status", "arguments": {}, "ok": true, "result_version": 1},
+    {
+      "id": "q32",
+      "name": "agy_get",
+      "arguments": {"task_id": "t-shop", "view": "compact"},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q15",
+      "name": "agy_start",
+      "arguments": {"project_id": "p-shop", "request_id": "op-1", "prompt": "Fix the cart total."},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q16",
+      "name": "agy_get",
+      "arguments": {"task_id": "t-shop", "view": "result", "turn_id": "turn-2"},
+      "ok": true,
+      "result_version": 1
+    },
+    {"id": "q28", "name": "agy_usage", "arguments": {"refresh": true}, "ok": true, "result_version": 1},
+    {
+      "id": "q05",
+      "name": "agy_sessions",
+      "arguments": {
+        "action": "import",
+        "project_id": "p-shop",
+        "session_id": "s-cart",
+        "confirm_not_open": true,
+        "request_id": "op-1"
+      },
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q10",
+      "name": "agy_events",
+      "arguments": {"task_id": "t-shop", "after": 42, "wait_seconds": 20},
+      "ok": true,
+      "result_version": 1
+    },
+    {
+      "id": "q08",
+      "name": "agy_sessions",
+      "arguments": {"action": "list", "project_id": "p-shop"},
+      "ok": true,
+      "result_version": 1
+    },
+    {"id": "q17", "name": "agy_status", "arguments": {}, "ok": true, "result_version": 1},
+    {
+      "id": "q01",
+      "name": "agy_events",
+      "arguments": {"task_id": "t-shop", "cursor": 42},
+      "ok": true,
+      "result_version": 1
+    }
+  ]
+}

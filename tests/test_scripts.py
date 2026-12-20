@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import io
 import json
 import os
@@ -23,24 +25,26 @@ from scripts import live_smoke as live, release_check as release
 
 class ReleaseTests(unittest.TestCase):
     version = __version__
-    init = f'__version__ = "{version}"\n'.encode()
-    metadata = f"Name: antigravity-local-mcp\nVersion: {version}\n\n".encode()
-    project = f'''[project]
-name = "antigravity-local-mcp"
-version = "{version}"
-dependencies = []
-[project.scripts]
-antigravity-local-mcp = "antigravity_local_mcp.cli:main"
-'''.encode()
+    metadata = (f"Metadata-Version: 2.4\nName: antigravity-local-mcp\nVersion: {version}\n"
+                "License-Expression: MIT\nLicense-File: LICENSE\nRequires-Python: >=3.11\n\n").encode()
+    project = (release.ROOT / "pyproject.toml").read_bytes()
     dist = f"antigravity_local_mcp-{version}.dist-info/"
-    modules = {release.INIT, "antigravity_local_mcp/cli.py"}
+    modules = release.expected_modules()
 
     def wheel(self, *, extra=None, remove=None, link=None):
-        files = {release.INIT: self.init, "antigravity_local_mcp/cli.py": b"def main(): pass",
-                 self.dist + "METADATA": self.metadata, self.dist + "WHEEL": b"Wheel-Version: 1.0",
-                 self.dist + "RECORD": b"", self.dist + "licenses/LICENSE": b"MIT",
-                 self.dist + "entry_points.txt": b"[console_scripts]\nantigravity-local-mcp = antigravity_local_mcp.cli:main\n"}
+        files = {name: (release.ROOT / name).read_bytes() for name in self.modules}
+        files[self.dist + "METADATA"] = self.metadata
+        files[self.dist + "WHEEL"] = b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        files[self.dist + "licenses/LICENSE"] = (release.ROOT / "LICENSE").read_bytes()
+        files[self.dist + "top_level.txt"] = b"antigravity_local_mcp\n"
+        files[self.dist + "entry_points.txt"] = b"[console_scripts]\nantigravity-local-mcp = antigravity_local_mcp.cli:main\n"
         files.update(extra or {})
+        record = self.dist + "RECORD"
+        rows = []
+        for path, data in files.items():
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+            rows.append(f"{path},sha256={digest},{len(data)}\n")
+        files.setdefault(record, ("".join(rows) + record + ",,\n").encode())
         if remove:
             del files[remove]
         data = io.BytesIO()
@@ -54,30 +58,66 @@ antigravity-local-mcp = "antigravity_local_mcp.cli:main"
         data.seek(0)
         return data
 
-    def sdist(self, *, extra=None, link=None, remove=None):
-        files = {"pyproject.toml": self.project, "README.md": b"readme", "LICENSE": b"MIT", "PKG-INFO": self.metadata,
-                 release.INIT: self.init, "antigravity_local_mcp/cli.py": b"def main(): pass"}
+    def sdist(self, *, extra=None, link=None, remove=None, link_type=tarfile.SYMTYPE, duplicate=None):
+        files = {name: (release.ROOT / name).read_bytes() for name in self.modules | release.PROJECT_FILES}
+        files[release.SOURCES] = "\n".join(sorted(files)).encode()
+        files["PKG-INFO"] = self.metadata
+        files["setup.cfg"] = b"[egg_info]\ntag_build = \ntag_date = 0\n"
         files.update(extra or {})
         if remove:
             del files[remove]
         temp = self.enterContext(tempfile.TemporaryDirectory(dir=os.environ.get("AGY_MCP_TEST_TMP")))
         path = Path(temp) / "src.tar.gz"
-        with tarfile.open(path, "w:gz") as archive:
+        with tarfile.open(path, "w:gz", compresslevel=1) as archive:
             for name, content in files.items():
                 item = tarfile.TarInfo(f"antigravity_local_mcp-{self.version}/{name}")
                 item.size = len(content)
+                if name.endswith("/"):
+                    item.type = tarfile.DIRTYPE
                 if name == link:
-                    item.type, item.linkname, item.size = tarfile.SYMTYPE, "../outside", 0
+                    item.type, item.linkname, item.size = link_type, "../outside", 0
                 archive.addfile(item, io.BytesIO(content))
+                if name == duplicate:
+                    archive.addfile(item, io.BytesIO(content))
         return path
 
     def test_accept_wheel_and_sdist(self):
-        release.inspect_wheel(self.wheel(), self.version, self.modules)
-        release.inspect_sdist(self.sdist(extra={"tests/test_something.py": b""}), self.version, self.modules)
+        package = release.ROOT / release.PACKAGE
+        self.assertEqual(self.modules, {p.relative_to(release.ROOT).as_posix() for p in package.rglob("*.py")})
+        release.inspect_wheel(self.wheel(), self.version)
+        release.inspect_sdist(self.sdist(), self.version)
+
+    def test_build_inputs_do_not_expand_to_local_python_files(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=os.environ.get("AGY_MCP_TEST_TMP"))))
+        (root / release.PACKAGE).mkdir()
+        for name in release.build_files():
+            (root / name).write_bytes((release.ROOT / name).read_bytes())
+        extra = "antigravity_local_mcp/local.py"
+        (root / extra).write_bytes(b"local = True")
+        self.assertNotIn(extra, release.expected_modules(root))
+        self.assertEqual(release.release_version(root), self.version)
+        # Both the direct wheel and sdist must have explicit, matching inputs.
+        manifest = (root / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
+        rules = [line.split() for line in manifest if line and not line.startswith("#")]
+        self.assertEqual(rules[0], ["global-exclude", "*"])
+        self.assertTrue(all(action == "include" for action, *_ in rules[1:]))
+        self.assertCountEqual([file for _, *names in rules[1:] for file in names], release.build_files(root))
+        (root / "antigravity_local_mcp/cli.py").unlink()
+        with self.assertRaisesRegex(ValueError, "cli.py"):
+            release.release_version(root)
+
+    def test_sdist_excludes_tests_and_local_files(self):
+        for name in ("tests/test_something.py", "tests/helpers.py", "scripts/run_tests.py",
+                     "antigravity_local_mcp/local.py", "config.toml", ".env", "state.sqlite3",
+                     "antigravity_local_mcp.egg-info/secrets.txt", "antigravity_local_mcp/local/settings.json"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                release.inspect_sdist(self.sdist(extra={name: b"x"}), self.version, self.modules)
 
     def test_wheel_excludes_extra_payload_and_links(self):
         for name in ("tests/extra.py", ".handoff/file", ".tmp/state", "other_package/__init__.py",
                      "antigravity_local_mcp/data.txt", "antigravity_local_mcp/unexpected.py",
+                     "LICENSE", self.dist + "LICENSE", self.dist + "RECORD.jws", "scripts/run_tests.py",
+                     "../outside", r"C:\outside", "data//name", "docs/./index", "a:b", "/absolute",
                      self.dist + "tests/file", "other-0.dist-info/METADATA", "antigravity_local_mcp/__pycache__/x.pyc"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 release.inspect_wheel(self.wheel(extra={name: b"x"}), self.version, self.modules)
@@ -85,19 +125,27 @@ antigravity-local-mcp = "antigravity_local_mcp.cli:main"
             release.inspect_wheel(self.wheel(link=release.INIT), self.version, self.modules)
 
     def test_missing_license_entry_or_source_module(self):
-        for name in (self.dist + "licenses/LICENSE", self.dist + "entry_points.txt", "antigravity_local_mcp/cli.py"):
+        for name in self.modules | {self.dist + file for file in release.WHEEL_FILES}:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 release.inspect_wheel(self.wheel(remove=name), self.version, self.modules)
-        with self.assertRaises(ValueError):
-            release.inspect_sdist(self.sdist(remove="LICENSE"), self.version, self.modules)
+        for name in self.modules | release.PROJECT_FILES | {release.SOURCES, "PKG-INFO", "setup.cfg"}:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                release.inspect_sdist(self.sdist(remove=name), self.version, self.modules)
 
     def test_verify_all_versions_entry_point_and_dependencies(self):
         for name, content in ((release.INIT, b'__version__ = "9.1.0"'), (self.dist + "METADATA", b"Version: 9\n"),
                               (self.dist + "METADATA", self.metadata.rstrip() + b"\nRequires-Dist: something\n"),
+                              (self.dist + "METADATA", self.metadata.replace(b"Metadata-Version: 2.4\n", b"")),
+                              (self.dist + "METADATA", self.metadata.replace(b"MIT", b"Unknown")),
+                              (self.dist + "METADATA", self.metadata.replace(b">=3.11", b">=3.14")),
+                              (self.dist + "entry_points.txt", b"[console_scripts]\nantigravity-local-mcp = "
+                                                               b"antigravity_local_mcp.cli:main\nother = module:run\n"),
                               (self.dist + "entry_points.txt", b"[console_scripts]\nwrong = module:run\n")):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 release.inspect_wheel(self.wheel(extra={name: content}), self.version, self.modules)
         for name, content in ((release.INIT, b'__version__ = "9"'), ("PKG-INFO", b"Version: 9\n"),
+                              ("pyproject.toml", self.project.replace(b"cli:main", b"other:run")),
+                              ("pyproject.toml", self.project.replace(b"dependencies = []", b'dependencies = ["other"]')),
                               ("pyproject.toml", self.project.replace(self.version.encode(), b"9.0.0"))):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 release.inspect_sdist(self.sdist(extra={name: content}), self.version, self.modules)
@@ -107,10 +155,29 @@ antigravity-local-mcp = "antigravity_local_mcp.cli:main"
                      "../outside", r"C:\outside", "data//name", "docs/./index"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 release.inspect_sdist(self.sdist(extra={name: b"fake"}), self.version, self.modules)
-        with self.assertRaises(ValueError):
-            release.inspect_sdist(self.sdist(link="README.md"), self.version, self.modules)
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                release.inspect_sdist(self.sdist(link="README.md", link_type=kind), self.version, self.modules)
         with self.assertRaises(ValueError):
             release.safe_member("/outside")
+
+    def test_duplicate_paths_and_extra_directories(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            release.inspect_sdist(self.sdist(duplicate="README.md"), self.version, self.modules)
+        for name in (release.INIT.upper(), "tests/", "antigravity_local_mcp/unknown/"):
+            for build, inspect in ((self.wheel, release.inspect_wheel), (self.sdist, release.inspect_sdist)):
+                with self.subTest(name=name, archive=build.__name__), self.assertRaises(ValueError):
+                    inspect(build(extra={name: b""}), self.version, self.modules)
+
+    def test_changed_bytes_and_misleading_generated_metadata(self):
+        for name in (self.dist + "licenses/LICENSE", self.dist + "RECORD", self.dist + "top_level.txt",
+                     self.dist + "WHEEL", "antigravity_local_mcp/cli.py"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                release.inspect_wheel(self.wheel(extra={name: b"changed"}), self.version, self.modules)
+        for name, data in (("LICENSE", b"changed"), ("antigravity_local_mcp/cli.py", b"changed"),
+                           (release.SOURCES, b"tests/test_local.py"), ("setup.cfg", b"[install]\nuser=true")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                release.inspect_sdist(self.sdist(extra={name: data}), self.version, self.modules)
 
     def test_required_dependency_failure(self):
         with patch.object(release.importlib.util, "find_spec", return_value=None), redirect_stdout(io.StringIO()):

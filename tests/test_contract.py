@@ -25,28 +25,23 @@ class CatalogTest(unittest.TestCase):
     def test_audit_probes(self):
         bad = [
             # The published schema can express these constraints.
-            ("skills", {}, True, "Supply exactly one of workdir, project_id"),
-            ("skills", {"workdir": "/tmp/mock", "project_id": "p"}, True, "Supply exactly one of workdir, project_id"),
-            ("sessions", {"action": "list"}, True, "Supply exactly one of workdir, project_id"),
-            ("sessions", {"action": "import", "project_id": "p"}, True, "Import needs session_id, request_id and confirm_not_open=true"),
-            ("send", {"task_id": "t", "prompt": "hi", "request_id": "k", "steer": True}, True, "Steering requires expected_turn_id"),
-            ("settings", {"task_id": "t", "request_id": "k"}, True, "Provide at least one setting"),
-            ("start", {"workdir": "/tmp/mock", "prompt": "hi", "request_id": "k", "timeout_seconds": 1}, True,
+            ("skills", {}, "Supply exactly one of workdir, project_id"),
+            ("skills", {"workdir": "/tmp/mock", "project_id": "p"}, "Supply exactly one of workdir, project_id"),
+            ("sessions", {"action": "list"}, "Supply exactly one of workdir, project_id"),
+            ("sessions", {"action": "import", "project_id": "p"}, "Import needs session_id, request_id and confirm_not_open=true"),
+            ("send", {"task_id": "t", "prompt": "hi", "request_id": "k", "steer": True}, "Steering requires expected_turn_id"),
+            ("settings", {"task_id": "t", "request_id": "k"}, "Provide at least one setting"),
+            ("start", {"workdir": "/tmp/mock", "prompt": "hi", "request_id": "k", "timeout_seconds": 1},
              "output_schema and timeout_seconds require headless"),
-            # These tools publish action/view guidance in text and enforce it in arguments().
-            ("worktrees", {"action": "create"}, False, "Missing required field for create"),
-            ("get", {"task_id": "t", "view": "artifact"}, False, "artifact view requires artifact_id"),
-            ("get", {"task_id": "t", "turn_id": "turn-1"}, False, "turn_id applies to result view"),
-            ("projects", {"action": "select"}, False, "List takes paging. Select/create takes path."),
+            ("worktrees", {"action": "create"}, "Missing required field for create"),
+            ("get", {"task_id": "t", "view": "artifact"}, "artifact view requires artifact_id"),
+            ("get", {"task_id": "t", "turn_id": "turn-1"}, "turn_id applies to result view"),
+            ("projects", {"action": "select"}, "List takes paging. Select/create takes path."),
         ]
-        for name, args, schema_rejects, message in bad:
+        for name, args, message in bad:
             with self.subTest(name=name, args=args):
-                schema = self.tools[name]["inputSchema"]
-                if schema_rejects:
-                    with self.assertRaises(BridgeError):
-                        validate(args, schema)
-                else:
-                    validate(args, schema)
+                with self.assertRaises(BridgeError):
+                    validate(args, self.tools[name]["inputSchema"])
                 with self.assertRaises(BridgeError) as err:
                     arguments("agy_" + name, args)
                 self.assertEqual((err.exception.code, err.exception.message), ("invalid_arguments", message))
@@ -146,9 +141,10 @@ class CatalogTest(unittest.TestCase):
                     self.assertFalse(choices)
                 for keyword in choices:
                     self.assertCountEqual(schema[keyword], [{"required": [field]} for field in fields])
-                self.assertEqual("allOf" in schema, name in {"start", "sessions", "settings", "send"})
+                nested = {"start", "sessions", "settings", "send", "agents", "events", "get", "projects", "worktrees"}
+                self.assertEqual("allOf" in schema, name in nested)
                 for branch in schema.get("allOf", []):
-                    self.assertTrue(choices)
+                    self.assertEqual(len(branch.keys() & {"anyOf", "oneOf", "maxProperties"}), 1)
                     self.assertNotIn("required", branch)
 
     def test_allof_rejects_unsupported_keywords_and_preserves_form_dialect(self):
@@ -159,6 +155,25 @@ class CatalogTest(unittest.TestCase):
         with self.assertRaises(BridgeError) as err:
             authority.answer({"kind": "question", "requestedSchema": schema, "questions": []}, {"content": {"q": "answer"}}, "agent", False)
         self.assertEqual(err.exception.code, "invalid_response")
+
+    def test_tool_only_constraints_never_enable_new_native_form_shapes(self):
+        question = {"type": "string"}
+        for restriction in ({"allOf": [{}]}, {"maxProperties": 1}):
+            for shape in (
+                {**restriction, "properties": {"q": question}},
+                {"properties": {"q": {**question, **restriction}}},
+                {"properties": {"q": question, "unused": {**question, **restriction}}},
+                {"properties": {"q": {"anyOf": [question, {"const": "other", **restriction}]}}},
+            ):
+                with self.subTest(shape=shape):
+                    schema = {"type": "object", **shape}
+                    validate({"q": "answer"}, schema)
+                    req = {"kind": "question", "requestedSchema": schema, "questions": []}
+                    with self.assertRaisesRegex(BridgeError, "unsupported form schema") as err:
+                        authority.answer(req, {"content": {"q": "answer"}}, "agent", False)
+                    self.assertEqual(err.exception.code, "invalid_response")
+        # A field name is not itself a keyword.
+        validate({"maxProperties": "answer"}, {"properties": {"maxProperties": question}}, code="invalid_response")
 
     def test_annotation_values(self):
         expected = {
@@ -201,7 +216,8 @@ class ContractTest(unittest.TestCase):
         for version in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
             tools = catalog(version)
             self.assertCountEqual([t["name"] for t in tools], ["agy_"+x for x in names.split()])
-            self.assertLess(len(json.dumps(tools).encode()), 40000)
+            wire = json.dumps({"tools": tools}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.assertLess(len(wire), 40000)
             for t in tools:
                 self.assertEqual("outputSchema" in t, version >= "2025-06-18")
                 self.assertEqual(set(t["annotations"]), {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"})

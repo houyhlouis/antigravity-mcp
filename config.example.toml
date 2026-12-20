@@ -7,8 +7,11 @@
 # file must not start with ~ (use absolute paths, or a plain command name on PATH
 # for agy_binary and git_binary; --config and tool folder arguments do expand ~),
 # and environment variables such as $HOME or %USERPROFILE% are not expanded.
-# After a change, run `python3 server.py stop` so the broker restarts with it.
-# See docs/configuration.md for details.
+# Before changing settings or the sign-in environment, finish work, quit all
+# clients and stop the broker with the original configuration. Back up the
+# entire private state directory while stopped. A new state_dir selects a
+# different endpoint and does not move existing tasks. Restart every client
+# after the change. Keep credentials out of this file. See docs/configuration.md.
 
 # Antigravity CLI: a plain command name (searched only in the absolute folders of
 # PATH) or an absolute path. On Windows, the native agy.exe.
@@ -22,9 +25,9 @@ agy_binary = "agy"
 # and your Antigravity quota.
 max_live_sessions = 4
 
-# true lets the main agent APPROVE Antigravity's permission prompts on your
-# behalf. Not needed for Antigravity's own Auto mode. Keep false unless you
-# fully trust the main agent.
+# true lets the main agent grant a one-time approval on your behalf when
+# Antigravity offers it. Auto mode works independently. Keep false unless
+# you fully trust the main agent.
 approval_relay = false
 
 # Close an idle agy process after this many minutes (0 = never). The next
@@ -34,8 +37,8 @@ idle_close_minutes = 30
 # Seconds without updates before the agent's own background work counts as settled.
 background_quiet_seconds = 15
 
-# Seconds a task with native subagents may stay silent before the server warns
-# that a subagent may be waiting for an approval Antigravity does not forward.
+# Quiet seconds before a possible_subagent_wait warning. Check agy_requests
+# for questions and permissions offered to the parent task's session.
 subagent_stall_seconds = 300
 
 # Git worktrees for parallel tasks (needs Git 2.36 or newer).

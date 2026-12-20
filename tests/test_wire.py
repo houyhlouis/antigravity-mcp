@@ -6,13 +6,13 @@ import sys
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from antigravity_local_mcp import __version__
+from antigravity_local_mcp import __version__, mcp_frames
 from antigravity_local_mcp.broker import ensure_broker, stop_broker
 from antigravity_local_mcp.errors import BridgeError
 from antigravity_local_mcp.ipc import rpc
 from antigravity_local_mcp.invocation import operator_command, review_step
 from antigravity_local_mcp.platforms import process_running
-from tests.helpers import Files, ROOT, key
+from tests.helpers import FAKE, Files, ROOT, key
 
 
 def fixture_cli():
@@ -35,6 +35,25 @@ def fixture_cli():
 FIXTURE_CLI = (sys.executable, "-c", "from tests.test_wire import fixture_cli; fixture_cli()")
 
 
+class BatchSizeTest(unittest.TestCase):
+    def test_large_result_leaves_room_for_later_replies(self):
+        active, sent = {}, []
+        frame = mcp_frames.Responses(active, sent.append, batch=True)
+        item = {"id": 1, "result": {"text": "x"*500}}
+        limit = len(mcp_frames.encode(**item)) + 3
+        with patch.object(mcp_frames, "FRAME_LIMIT", limit):
+            self.assertTrue(frame.reserve(1))
+            frame.reply(**item)
+            self.assertTrue(frame.reserve("ping"))
+            frame.reply(id="ping", result={})
+            frame.flush()
+        self.assertFalse(active)
+        self.assertLessEqual(len(sent[0]) + 1, limit)
+        large, ping = json.loads(sent[0])
+        self.assertEqual((large["id"], large["error"]["code"]), (1, -32603))
+        self.assertEqual(ping, {"jsonrpc": "2.0", "id": "ping", "result": {}})
+
+
 class WireTest(Files, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.files()
@@ -43,8 +62,8 @@ class WireTest(Files, unittest.IsolatedAsyncioTestCase):
     async def shutdown(self):
         await stop_broker(self.config)
 
-    async def process(self, *args, command=(sys.executable, str(ROOT/"server.py"))):
-        return await asyncio.create_subprocess_exec(*command, "--config", str(self.path), *args, cwd=ROOT,
+    async def process(self, *args, command=(sys.executable, str(ROOT/"server.py")), cwd=ROOT):
+        return await asyncio.create_subprocess_exec(*command, "--config", str(self.path), *args, cwd=cwd,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
 
     async def cli(self, *args, input_data=b"", expected=0, **kwargs):
@@ -132,16 +151,72 @@ class WireTest(Files, unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.config.state_dir/"broker.json").exists())
 
     async def test_doctor_uses_readonly_sign_in_query(self):
-        from unittest.mock import patch
         report = json.loads((await self.cli("doctor", "--json"))[0])
         self.assertTrue(report["signed_in"])
+        self.assertTrue(report["installation_ready"])
+        self.assertEqual(report["bridge_version"], __version__)
+        self.assertEqual(report["version"], report["agy_version"])
         with patch.dict(os.environ, {"FAKE_AGY_AUTH": "missing"}):
             report = json.loads((await self.cli("doctor", "--json", expected=1))[0])
         self.assertFalse(report["signed_in"])
+        self.assertTrue(report["installation_ready"])
+        self.assertFalse(report["ok"])
         self.assertEqual(report["findings"][0]["code"], "not_signed_in")
         self.assertEqual([r["argv"] for r in self.native()], [["--version"], ["acp", "--help"],
                          ["-p", "/model", "--output-format", "json"]]*2)
         self.assertFalse((self.config.state_dir/"broker.json").exists())
+
+    async def test_doctor_distinguishes_missing_and_unsupported_installations(self):
+        for raw, version in (("1.4.99", "1.4.99"), ("unknown", None)):
+            with patch.dict(os.environ, {"FAKE_AGY_VERSION": raw}):
+                report = json.loads((await self.cli("doctor", "--json", expected=1))[0])
+            self.assertFalse(report["installation_ready"])
+            self.assertEqual((report["bridge_version"], report["agy_version"]), (__version__, version))
+            self.assertEqual(report["version"], version)
+            self.assertEqual(report["findings"][0]["code"], "agy_unsupported")
+        self.config = self.configure(agy_binary=str(self.root / "absent.py"))
+        report = json.loads((await self.cli("doctor", "--json", expected=1))[0])
+        self.assertEqual(report["findings"][0]["code"], "agy_not_found")
+        self.assertEqual((report["version"], report["bridge_version"]), (__version__, __version__))
+        self.assertIsNone(report["agy_version"])
+        self.assertFalse(report["installation_ready"])
+        self.assertIsNone(report["signed_in"])
+        self.assertTrue(report["sign_in_reason"])
+
+    async def test_degraded_doctor_and_running_broker_refresh_replaced_executable(self):
+        binary = self.root / "native fixture.py"
+        self.config = self.configure(agy_binary=str(binary))
+        def install(version, unavailable):
+            # Inject a failed read in the documented slash-command envelope.
+            staging = binary.with_suffix(".new")
+            staging.write_text("import os, sys\n"
+                               f"sys.path.insert(0, {str(FAKE.parent)!r})\n"
+                               f"os.environ['FAKE_AGY_VERSION'] = {version!r}\n"
+                               f"if {unavailable} and sys.argv[1:] == ['-p', '/model', '--output-format', 'json']:\n"
+                               "    print('{\"status\":\"ERROR\",\"error\":\"Read unavailable for person@example.test\"}')\n"
+                               "    raise SystemExit(1)\n"
+                               "from fake_agy import main\nraise SystemExit(main())\n", encoding="utf-8")
+            staging.replace(binary)
+        install("1.5.13", True)
+        report = json.loads((await self.cli("doctor", "--json", expected=1))[0])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["findings"], [{"code": "sign_in_unknown", "message": report["sign_in_reason"]}])
+        self.assertIsNone(report["broker"])
+        status = json.loads((await self.cli("status"))[0])
+        self.assertTrue(status["ok"])
+        for row in (report, status):
+            self.assertEqual((row["version"], row["agy_version"], row["bridge_version"]), ("1.5.13", "1.5.13", __version__))
+            self.assertTrue(row["installation_ready"])
+            self.assertIsNone(row["signed_in"])
+            self.assertIn("Read unavailable", row["sign_in_reason"])
+            self.assertNotIn("person@example.test", str(row))
+        install("1.5.21", False)
+        for args in (("status",), ("doctor", "--json")):
+            updated = json.loads((await self.cli(*args))[0])
+            self.assertTrue(updated["ok"])
+            self.assertTrue(updated["signed_in"])
+            self.assertEqual((updated["version"], updated["agy_version"]), ("1.5.21", "1.5.21"))
+            self.assertEqual(updated["broker"]["pid"], status["broker"]["pid"])
 
     async def test_cli_status_doctor_review_and_graceful_stop(self):
         self.assertEqual((await self.cli("--version"))[0].strip(), __version__)
@@ -230,8 +305,8 @@ class WireTest(Files, unittest.IsolatedAsyncioTestCase):
         await stop_broker(changed)
         self.assertFalse(process_running(results[0]["pid"]))
 
-    async def client(self, version, capabilities):
-        proc = await self.process("serve")
+    async def client(self, version, capabilities, **options):
+        proc = await self.process("serve", **options)
         async def close():
             if proc.returncode is None:
                 proc.stdin.close()
@@ -242,9 +317,12 @@ class WireTest(Files, unittest.IsolatedAsyncioTestCase):
                     await proc.wait()
         self.addAsyncCleanup(close)
         class Client:
-            async def send(self, **msg):
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", **msg}).encode()+b"\r\n")
+            async def frame(self, message):
+                proc.stdin.write(json.dumps(message).encode()+b"\r\n")
                 await proc.stdin.drain()
+
+            async def send(self, **msg):
+                await self.frame({"jsonrpc": "2.0", **msg})
 
             async def read(self):
                 line = await asyncio.wait_for(proc.stdout.readline(), 8)
@@ -263,6 +341,102 @@ class WireTest(Files, unittest.IsolatedAsyncioTestCase):
         result = (await client.read())["result"]
         await client.send(method="notifications/initialized")
         return client, result
+
+    async def test_batches_only_on_negotiated_march_revision(self):
+        ping = {"jsonrpc": "2.0", "method": "ping"}
+        for version in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
+            with self.subTest(version=version):
+                client, _ = await self.client(version, {})
+                await client.frame([{**ping, "id": 2}, {**ping, "id": "2"}])
+                response = await client.read()
+                if version == "2025-03-26":
+                    self.assertEqual(response, [{"jsonrpc": "2.0", "id": i, "result": {}} for i in (2, "2")])
+                    # No empty output array or per-notification errors.
+                    await client.frame([ping, {"jsonrpc": "2.0", "method": "notifications/unknown"}])
+                else:
+                    self.assertIsNone(response["id"])
+                    self.assertEqual(response["error"]["code"], -32600)
+                await client.frame([])
+                invalid = await client.read()
+                self.assertIsNone(invalid["id"])
+                self.assertEqual(invalid["error"]["code"], -32600)
+                await client.send(id=3, method="ping")
+                self.assertEqual(await client.read(), {"jsonrpc": "2.0", "id": 3, "result": {}})
+                await client.close()
+
+    async def test_march_batch_cannot_negotiate_or_bypass_readiness(self):
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                           "clientInfo": {"name": "offline", "version": "1"}}}
+        listing = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        ready = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        batch = [listing, ready, {**init, "id": 3}, {**listing, "id": 4}]
+        frames = ([init, ready], init, batch, {"jsonrpc": "2.0", "id": 5, "method": "ping"})
+        out, _ = await self.cli("serve", input_data=b"".join(json.dumps(f).encode() + b"\n" for f in frames))
+        invalid, selected, replies, ping = map(json.loads, out.splitlines())
+        self.assertEqual((invalid["id"], invalid["error"]["code"]), (None, -32600))
+        self.assertEqual(selected["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual([r["id"] for r in replies], [2, 3, 4])
+        self.assertEqual([r["error"]["code"] for r in replies[:2]], [-32002, -32600])
+        self.assertEqual(len(replies[2]["result"]["tools"]), 23)
+        self.assertEqual(ping, {"jsonrpc": "2.0", "id": 5, "result": {}})
+
+    async def test_march_mixed_batch_checks_each_element_and_keeps_legacy_results(self):
+        client, _ = await self.client("2025-03-26", {})
+        call = {"jsonrpc": "2.0", "method": "tools/call"}
+        ping = {"jsonrpc": "2.0", "method": "ping", "id": "check"}
+        await client.frame([
+            {**call, "id": 2, "params": {"name": "agy_list"}},
+            {"jsonrpc": "2.0", "method": "notifications/unknown"},
+            {**call, "params": {"name": "agy_start", "arguments": {
+                "request_id": "ignored", "prompt": "ignored", "workdir": str(self.work)}}},
+            ping, None, 4, [], {}, {"jsonrpc": "2.0"}, {**ping, "id": False},
+            {**ping, "id": 3, "method": "unknown"}, {**ping, "id": 4, "params": []},
+            {**call, "id": 5, "params": {"name": "unknown"}},
+            {**call, "id": 6, "params": {"name": "agy_list", "arguments": {"invalid": True}}},
+            {**call, "id": 7, "params": {"name": "agy_get", "arguments": {"task_id": "absent"}}},
+        ])
+        rows = await client.read()
+        self.assertIsInstance(rows, list)
+        self.assertEqual([r["id"] for r in rows], [2, "check", *([None]*6), 3, 4, 5, 6, 7])
+        self.assertTrue(all(r["jsonrpc"] == "2.0" for r in rows))
+        self.assertEqual(rows[1]["result"], {})
+        self.assertEqual([r["error"]["code"] for r in rows[2:-2]], [-32600]*6 + [-32601, -32602, -32602])
+        for row, code in ((rows[0], None), (rows[-2], "invalid_arguments"), (rows[-1], "not_found")):
+            result = row["result"]
+            self.assertNotIn("structuredContent", result)
+            data = json.loads(result["content"][0]["text"])
+            self.assertEqual(data["ok"], code is None)
+            if code:
+                self.assertTrue(result["isError"])
+                self.assertEqual(data["error"]["code"], code)
+        self.assertIn("result", await client.call("agy_list", {}, rid="next"))
+        self.assertEqual(self.native(), [])
+
+    async def test_batch_cancellation_and_duplicates_across_frames(self):
+        await ensure_broker(self.config)
+        client, _ = await self.client("2025-03-26", {})
+        poll = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "agy_events", "arguments": {"wait_seconds": 25}}}
+        ping = {"jsonrpc": "2.0", "id": 10, "method": "ping"}
+        cancel = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9}}
+        await client.frame([poll, ping, ping])
+        for rid in (9, 10):
+            await client.send(id=rid, method="ping")
+            duplicate = await client.read()
+            self.assertEqual((duplicate["id"], duplicate["error"]["code"]), (rid, -32600))
+        # An independent batch must finish even while the first waits for its poll.
+        await client.frame([{**ping, "id": 11}])
+        self.assertEqual(await client.read(), [{"jsonrpc": "2.0", "id": 11, "result": {}}])
+        await client.frame([cancel])
+        first, duplicate = await client.read()
+        self.assertEqual(first, {"jsonrpc": "2.0", "id": 10, "result": {}})
+        self.assertEqual((duplicate["id"], duplicate["error"]["code"]), (10, -32600))
+        # Cancellation before the coroutine starts must also release the batch.
+        await client.frame([poll, cancel, ping])
+        self.assertEqual(await client.read(), [first])
+        await client.send(id=9, method="ping")
+        self.assertEqual(await client.read(), {"jsonrpc": "2.0", "id": 9, "result": {}})
 
     async def test_stdio_versions_catalog_results_errors_and_ping(self):
         for version in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "future"):
@@ -317,7 +491,8 @@ class WireTest(Files, unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.02)
         cursor = (await self.tool("events", task_id=tid))["cursor"]
         await c.send(id=10, method="tools/call", params={"name": "agy_events", "arguments": {"task_id": tid, "after": cursor, "wait_seconds": 25}})
-        await asyncio.sleep(.12)
+        await c.send(id=10, method="ping")
+        self.assertEqual((await c.read())["error"]["code"], -32600)
         await c.send(method="notifications/cancelled", params={"requestId": 10})
         await c.send(id=11, method="ping")
         self.assertEqual((await c.read())["id"], 11)

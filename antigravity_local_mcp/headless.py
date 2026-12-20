@@ -12,9 +12,11 @@ import subprocess
 import sys
 import threading
 import time
+from subprocess import Popen
 
 from antigravity_local_mcp.errors import BridgeError, RedactedText
-from .platforms import kill_owned_group
+from . import lifecycle as life
+from .platforms import group_running, kill_owned_group, wait_empty
 from .process_identity import start_identity
 
 
@@ -214,8 +216,13 @@ class StreamParser:
             events.extend(self._text(finish=True))
         if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta", ""), str):
             self._pending_step = meta
-            events.extend(self._text(step.get("text_delta", ""), finish=step.get("state") == "DONE"))
+            fragments = self._text(step.get("text_delta", ""), finish=step.get("state") == "DONE")
+            events.extend(fragments)
             if step.get("text_delta"):
+                # Text redaction can buffer this entire fragment. Preserve its
+                # parent ID before the next step replaces the buffered metadata.
+                if "conversation_id" in meta and not any("conversation_id" in item for item in fragments):
+                    events.append({"kind": "step_identity", "conversation_id": meta["conversation_id"]})
                 return events
         if isinstance(step.get("tool_info"), dict) or step.get("step_type") == "tool":
             info = _clean(step["tool_info"]) if isinstance(step.get("tool_info"), dict) else {}
@@ -315,27 +322,47 @@ def parse_stderr(text) -> dict:
 
 
 def outcome(result, exit_code, stderr_info, *, schema_requested=False) -> dict:
+    received = result is not None
     raw = result if isinstance(result, dict) else {}
-    public = {k: v for k, v in raw.items() if k != "structured_output"}
+    # Keep the original private result for the artifact. Project only fields
+    # needed by the broker, isolating accounting from the terminal decision.
+    public = {k: raw[k] for k in ("response", "denied_actions", "error") if k in raw}
+    counters = life.usage_values(raw.get("usage"))
+    usage = {k: v for k, v in counters.items() if not _SENSITIVE_FIELD.search(k) and _safe_text(k) == k}
     result = _clean(public)
     redacted = result != public
-    if "structured_output" in raw:
-        result["structured_output"] = raw["structured_output"]
     stderr_info = stderr_info or {}
     native = stderr_info.get("agy_error") or {}
-    status = result.get("status")
-    reason = result.get("finished_reason")
-    answer = {"response": result.get("response", ""), "usage": result.get("usage", {}),
-              "denied_actions": result.get("denied_actions", [])}
-    if redacted:
+    status = raw.get("status")
+    reason = life.native_reason(raw.get("finished_reason"))
+    denied = result.get("denied_actions")
+    answer = {"response": result.get("response", ""), "usage": usage,
+              "denied_actions": denied if isinstance(denied, list) else []}
+    if redacted or usage != counters:
         answer["redacted"] = True
-    for field in ("structured_output", "finished_reason"):
-        if field in result:
-            answer[field] = result[field]
+    if "structured_output" in raw:
+        answer["structured_output"] = raw["structured_output"]
+    if "finished_reason" in raw:
+        answer["finished_reason"] = reason
+    if type(raw.get("num_turns")) is int and life.accounting_number(raw["num_turns"]):
+        answer["num_turns"] = raw["num_turns"]
+    if life.accounting_number(raw.get("duration_seconds")):
+        answer["duration_seconds"] = raw["duration_seconds"]
     if answer["denied_actions"]:
         answer["next_steps"] = [_DENIED]
+    # Recorded successful print-mode results omit finished_reason. An explicit
+    # unrecognized reason or a nonterminal status cannot establish success.
+    reasons = {"SUCCESS": ("end_turn", "interrupted", "print_timeout"),
+               "ERROR": ("error", "print_timeout", "interrupted"),
+               "CANCELED": ("interrupted",), "CANCELLED": ("interrupted",), "INTERRUPTED": ("interrupted",)}
+    if received and (not isinstance(status, str) or status not in reasons or
+                     ("finished_reason" in raw and reason not in reasons[status]) or
+                     not isinstance(answer["response"], str)):
+        description = status if status in ("INVALID", "WAITING", "RUNNING") else "invalid terminal result"
+        return {**answer, "status": "failed", "unknown": True, "error_code": "invalid_response",
+                "message": f"Antigravity returned {description}. The outcome is unknown."}
     if (status in ("CANCELED", "CANCELLED", "INTERRUPTED") or reason == "interrupted" or
-            (not result and exit_code in (-signal.SIGINT, 130, 0xC000013A, -1073741510))):
+            (not raw and exit_code in (-signal.SIGINT, 130, 0xC000013A, -1073741510))):
         return {**answer, "status": "interrupted"}
     if status == "SUCCESS" and exit_code == 0 and not native and reason != "print_timeout":
         if schema_requested and answer.get("structured_output") is None:
@@ -373,12 +400,11 @@ def outcome(result, exit_code, stderr_info, *, schema_requested=False) -> dict:
         failure = "quota_exhausted"
     elif re.search(r"\b429\b|rate[-_ ]limit|too many requests", markers, re.I):
         failure = "rate_limited"
-    elif not result and not native and exit_code == 0:
+    elif not raw and not native and exit_code == 0:
         failure = "invalid_response"
+        answer["unknown"] = True
     else:
         failure = "native_rejected"
-    if status in ("INVALID", "WAITING", "RUNNING") and status not in message:
-        message = f"{status}: {message}"
     return {**answer, "status": "failed", "error_code": failure, "message": message,
             "native_code": code if code is not None else exit_code}
 
@@ -432,7 +458,7 @@ def _cancel_pipe_write(thread):
 
 class HeadlessRun:
     def __init__(self, argv, *, cwd, env, prompt_text, on_event, popen=None, prompt_limit=256 << 10,
-                 capture_tool_outputs=False):
+                 capture_tool_outputs=False, defer_prompt=False):
         self._argv, self._cwd, self._env = list(argv), cwd, env
         _check_argv(self._argv)
         self._input = encode_prompt(prompt_text, max_bytes=prompt_limit)
@@ -442,10 +468,16 @@ class HeadlessRun:
         self._parser = StreamParser(capture_tool_outputs=capture_tool_outputs)
         self._threads = []
         self._stop = threading.Event()
+        self._prompt_gate = threading.Event()
+        if not defer_prompt:
+            self._prompt_gate.set()
         self._lock = threading.RLock()
         self._wait_lock = threading.Lock()
         self._interrupted = False
-        self.start_identity = None
+        self.pid = self.start_identity = self.job_name = None
+        self.exit_code = None
+        self.cleanup_method = self.cleanup_error = None
+        self.cleanup_confirmed = self._stop_requested = self._group_gone = False
         self._forced = False
         self._io_error = False
         self._tail = collections.deque()
@@ -462,7 +494,7 @@ class HeadlessRun:
 
     def start(self) -> int:
         with self._lock:
-            if self._process is not None or self._answer is not None:
+            if self.pid is not None:
                 raise BridgeError("state_conflict", "This headless turn has already started.")
             if sys.platform == "win32":
                 options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
@@ -474,11 +506,17 @@ class HeadlessRun:
             except OSError:
                 raise BridgeError("agy_not_found", "The agy process could not be started.") from None
             self._process = p
+            self.pid = p.pid
+            self.cleanup_method = "posix_process_group"
             try:
                 if sys.platform == "win32":
                     from .windows import ProcessJob
-                    self._job = ProcessJob.assign(p)
-                if self._popen is subprocess.Popen:
+                    self.cleanup_method = "taskkill"
+                    self._job = ProcessJob.assign(p, recoverable=True)
+                    if self._job is not None:
+                        self.cleanup_method = "windows_job"
+                        self.job_name = self._job.name
+                if isinstance(p, Popen):
                     self.start_identity = start_identity(p.pid)
                 for fn, pipe in ((self._stdout, p.stdout), (self._stderr, p.stderr), (self._write, p.stdin)):
                     thread = threading.Thread(target=self._pump, args=(fn, pipe), daemon=True,
@@ -490,9 +528,15 @@ class HeadlessRun:
                 self._stop.set()
                 for stream in (p.stdin, p.stdout, p.stderr):
                     stream.close()
-                p.wait()
-                if self._job:
-                    self._job.close()
+                try:
+                    self.exit_code = p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._cleanup_failed("The headless root did not exit")
+                else:
+                    self._confirm_cleanup(p)
+                if self.cleanup_error:
+                    raise BridgeError.from_dict(self.cleanup_error.to_dict())
+                self._process = None
                 raise
             return p.pid
 
@@ -504,8 +548,18 @@ class HeadlessRun:
             if not self._stop.is_set():
                 self._io_error = True
 
+    def release_prompt(self):
+        """Allow the single stdin write after the broker commits the ownership record."""
+        self._prompt_gate.set()
+
+    def _discard_prompt(self):
+        if not self._prompt_gate.is_set():
+            self._input = b""
+            self._prompt_gate.set()
+
     def _write(self, pipe):
         try:
+            self._prompt_gate.wait()
             data = memoryview(self._input)
             if sys.platform != "win32":
                 try:
@@ -589,6 +643,7 @@ class HeadlessRun:
             p = self._process
             if p is None or p.poll() is not None or self._interrupted:
                 return
+            self._discard_prompt()
             self._interrupted = True
             try:
                 if sys.platform == "win32":
@@ -621,22 +676,95 @@ class HeadlessRun:
     def terminate(self) -> None:
         with self._lock:
             p = self._process
-            if p is None:
+            if p is None or self.exit_code is not None:
                 return
-            self._interrupted = True
-            self._forced = True
-            self._kill_tree(p)
+            self._discard_prompt()
+            if p.poll() is None:
+                self._interrupted = True
+                self._forced = True
+                if self.cleanup_error:
+                    self._stop_requested = False
+                    self.cleanup_error = None
+            self._request_stop(p)
 
     def _kill_tree(self, p):
+        if sys.platform == "win32":
+            from .windows import terminate_popen_tree
+            if self.exit_code is not None and self._job is None:
+                raise OSError("The Windows job is unavailable and the root has exited. Cannot use taskkill")
+            if failure := terminate_popen_tree(p, self._job):
+                raise OSError(failure)
+        else:
+            if self.exit_code is not None and not isinstance(p, Popen):
+                raise OSError("Cannot identify the original child process group")
+            exited = self.exit_code is not None or p.poll() is not None
+            self._group_gone = not kill_owned_group(p.pid, root_exited=exited)
+
+    def _cleanup_failed(self, detail):
+        self.cleanup_error = BridgeError("transport_unavailable",
+            f"Cannot verify headless process tree cleanup. {detail}", uncertain=True, cleanup_method=self.cleanup_method)
+
+    def _request_stop(self, p):
+        if self._stop_requested:
+            return
+        self._stop_requested = True
         try:
-            if sys.platform == "win32":
-                from .windows import terminate_popen_tree
-                terminate_popen_tree(p, self._job)
-            else:
-                kill_owned_group(p.pid, root_exited=p.poll() is not None)
-        except (OSError, subprocess.TimeoutExpired):
-            if p.poll() is None:
-                p.kill()
+            self._kill_tree(p)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self._stop_requested = False
+            self._cleanup_failed(_safe_text(str(exc)) or type(exc).__name__)
+            if sys.platform != "win32" and self.exit_code is None and p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+    def _verify_tree(self, p, timeout):
+        if self._job is not None:
+            wait_empty(self._job.running, timeout=timeout)
+        elif self.cleanup_method == "posix_process_group" and not self._group_gone:
+            if not isinstance(p, Popen):
+                raise OSError("Cannot verify the original child process group")
+            wait_empty(group_running, p.pid, timeout=timeout)
+
+    def _confirm_cleanup(self, p, timeout=5):
+        """The waiter's lock serializes proof and retry. Pump threads keep draining."""
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+            if self.cleanup_confirmed or self.cleanup_error:
+                return
+            self._request_stop(p)
+        if self.cleanup_error:
+            return
+        try:
+            self._verify_tree(p, timeout)
+            if self._job is not None:
+                self._job.close()
+                self._job = None
+        except OSError as exc:
+            self._cleanup_failed(_safe_text(str(exc)) or type(exc).__name__)
+            return
+        self.cleanup_confirmed = True
+
+    def retry_cleanup(self):
+        """Recheck a stopped root using only this run's retained ownership."""
+        if self.exit_code is None:
+            raise BridgeError("state_conflict", "Wait for the headless process to exit before retrying cleanup.")
+        with self._wait_lock:
+            if self.cleanup_confirmed:
+                return
+            if self.cleanup_method != "taskkill":
+                # Repeat a failed stop, but a successful signal followed by
+                # an inconclusive check needs only another read-only probe.
+                self.cleanup_error = None
+                self._confirm_cleanup(self._process)
+            elif self.cleanup_error is None:
+                self._cleanup_failed("The root has exited. Cannot retry taskkill")
+            if self.cleanup_error:
+                raise BridgeError.from_dict(self.cleanup_error.to_dict())
+            self._process = None
 
     def wait(self, timeout=None) -> dict:
         if threading.current_thread() in self._threads:
@@ -658,8 +786,13 @@ class HeadlessRun:
                 raise BridgeError("state_conflict", "Start the headless run before waiting.")
             try:
                 code = p.wait(timeout=remaining())
+                self.exit_code = code
             except subprocess.TimeoutExpired:
                 raise BridgeError("native_timeout", "The headless process is still running.") from None
+            self._discard_prompt()
+            # A successful result and EOF can coexist with a live helper.
+            # Prove ownership separately so failure cannot erase the verdict.
+            self._confirm_cleanup(p, 5 if deadline is None else min(5, remaining()))
             drain_until = time.monotonic() + _DRAIN_GRACE
             if deadline is not None:
                 drain_until = min(deadline, drain_until)
@@ -670,7 +803,6 @@ class HeadlessRun:
                 with self._lock:
                     if self._interrupted:
                         self._forced = True
-                    self._kill_tree(p)
                 self._stop.set()
                 if sys.platform == "win32":
                     _cancel_pipe_write(self._threads[-1])
@@ -683,27 +815,13 @@ class HeadlessRun:
                 for thread in self._threads:
                     thread.join(max(0, close_until-time.monotonic()))
                 if any(thread.is_alive() for thread in self._threads):
-                    with self._lock:
-                        if self._timer:
-                            self._timer.cancel()
-                            self._timer = None
-                        if self._job:
-                            self._job.close()
-                            self._job = None
                     raise BridgeError("native_timeout", "Headless event delivery did not finish before pipe shutdown")
             with self._lock:
-                if self._timer:
-                    self._timer.cancel()
-                    self._timer = None
                 result = self._parser.result
                 native = result or {}
                 acknowledged = native.get("status") in ("CANCELED", "CANCELLED", "INTERRUPTED") or native.get("finished_reason") == "interrupted"
-                if self._job:
-                    if self._interrupted and not self._forced and not result:
-                        # A console break may end the root without a native reply.
-                        # Its job still identifies any surviving helper processes.
-                        self._forced = self._job.kill()
-                    self._job.close()
+                if self.cleanup_method == "windows_job" and self._interrupted and not result and self.cleanup_confirmed:
+                    self._forced = True
                 tail = b"".join(self._tail).decode("utf-8")
                 info = parse_stderr(tail)
                 info["agy_error"] = self._native_error
@@ -723,7 +841,8 @@ class HeadlessRun:
                                    message="Delivery of headless output was incomplete.")
                 self._answer = {"exit_code": code, "result": result, "outcome": verdict,
                                 "stderr_tail": tail, "interrupted": self._interrupted}
-                self._process = None
+                if self.cleanup_confirmed:
+                    self._process = None
                 return self._answer
         finally:
             self._wait_lock.release()

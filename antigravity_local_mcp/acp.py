@@ -123,8 +123,11 @@ class Peer:
         self.pending = {}
         self.process = self.reader = self.stderr = None
         self.transport = self.job = self.finished = None
+        self.job_name = None
         self._termination = None
         self._close_deadline = None
+        self.cleanup_method = self.cleanup_error = None
+        self.cleanup_confirmed = False
 
     async def start(self, argv, cwd, log):
         loop = asyncio.get_running_loop()
@@ -140,53 +143,71 @@ class Peer:
             raise BridgeError("agy_not_found", f"Cannot start Antigravity: {exc}") from exc
         self.process = asyncio.subprocess.Process(self.transport, protocol, loop)
         try:
+            self.cleanup_method = "posix_process_group"
             if sys.platform == "win32":
                 from .windows import ProcessJob
-                self.job = ProcessJob.assign(self.transport.get_extra_info("subprocess"))
-            self.reader = asyncio.create_task(self._read())
+                self.cleanup_method = "taskkill"
+                self.job = ProcessJob.assign(self.transport.get_extra_info("subprocess"), recoverable=True)
+                if self.job is not None:
+                    self.cleanup_method = "windows_job"
+                    self.job_name = self.job.name
+            self.reader = asyncio.create_task(self._read(protocol.root_exited))
             if log:
                 self.stderr = asyncio.create_task(write_stderr(self.process.stderr, log, self.on_log_warning))
             readers = [self.reader, self.stderr] if self.stderr is not None else [self.reader]
             self.finished = asyncio.create_task(self._finish(protocol, readers))
         except BaseException:
-            try:
-                await terminate_tree(self.process, self.job, transport=self.transport)
-                await asyncio.gather(*(task for task in (self.reader, self.stderr) if task), return_exceptions=True)
-            finally:
-                if self.job is not None:
-                    self.job.close()
-                    self.job = None
-                self.process = None
+            await self._force_stop()
+            await asyncio.gather(*(task for task in (self.reader, self.stderr) if task), return_exceptions=True)
+            if self.cleanup_error:
+                raise BridgeError.from_dict(self.cleanup_error.to_dict())
+            self.process = None
             raise
         return self.process.pid
 
-    async def _force_stop(self):
-        if self._termination is None:
-            self._termination = asyncio.create_task(terminate_tree(self.process, self.job, transport=self.transport))
+    async def _cleanup(self):
+        try:
+            await terminate_tree(self.process, self.job, transport=self.transport)
+            if self.job is not None:
+                self.job.close()
+                self.job = None
+        except OSError as exc:
+            detail = redact(str(exc)) or type(exc).__name__
+            self.cleanup_error = BridgeError("transport_unavailable",
+                f"Cannot verify Antigravity process tree cleanup. {detail}",
+                uncertain=True, cleanup_method=self.cleanup_method)
+            return
+        self.cleanup_confirmed = True
+        self.cleanup_error = None
+        if self.finished is not None and self.finished.done():
+            # An explicit retry succeeded after an earlier unconfirmed exit.
+            self.on_exit(self.process.returncode)
+
+    async def _force_stop(self, *, retry=False):
+        # A failed taskkill leaves no handle for a second attempt after root
+        # exit. Preserve its original diagnostic instead of retargeting a PID.
+        if self.cleanup_method == "taskkill" and self.process.returncode is not None:
+            retry = False
+        if self._termination is None or (retry and self._termination.done() and self.cleanup_error):
+            self._termination = asyncio.create_task(self._cleanup())
         await asyncio.shield(self._termination)
 
     async def _finish(self, protocol, readers):
-        try:
-            await protocol.root_exited.wait()
-            remaining = 1.0
-            if self._close_deadline is not None:
-                remaining = max(0.0, self._close_deadline-asyncio.get_running_loop().time())
-            _, pending = await asyncio.wait(readers, timeout=remaining)
-            if pending:
-                await self._force_stop()
-                _, pending = await asyncio.wait(pending, timeout=0.25)
-                for task in pending:
-                    task.cancel()
-            results = await asyncio.gather(self.process.wait(), *readers, return_exceptions=True)
-            return [r for r in results if not isinstance(r, asyncio.CancelledError)]
-        finally:
-            if self.job is not None:
-                try:
-                    if self._termination is not None:
-                        await asyncio.shield(self._termination)
-                finally:
-                    self.job.close()
-                    self.job = None
+        await protocol.root_exited.wait()
+        remaining = 1.0
+        if self._close_deadline is not None:
+            remaining = min(remaining, max(0.0, self._close_deadline-asyncio.get_running_loop().time()))
+        _, pending = await asyncio.wait(readers, timeout=remaining)
+        # EOF says nothing about descendants with independent stdio. Finish
+        # ownership before telling the session that the root is gone.
+        await self._force_stop()
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=0.25)
+            for task in pending:
+                task.cancel()
+        results = await asyncio.gather(*readers, return_exceptions=True)
+        self._disconnected(self.process.returncode)
+        return [r for r in results if not isinstance(r, asyncio.CancelledError)]
 
     def write(self, value):
         frame = json_text({"jsonrpc": "2.0", **value}).encode() + b"\n"
@@ -235,7 +256,7 @@ class Peer:
         finally:
             self.pending.pop(key, None)
 
-    async def _read(self):
+    async def _read(self, root_exited):
         try:
             async for line in frames(self.process.stdout, LINE_LIMIT):
                 try:
@@ -257,35 +278,49 @@ class Peer:
                             elif isinstance(data.get("result"), dict):
                                 callback(data["result"], None)
                             else:
-                                callback(None, BridgeError("native_rejected", "Invalid Antigravity response"))
+                                callback(None, BridgeError("native_rejected", "Invalid Antigravity response", invalid_result=True))
                 except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
                     self.on_warning("Invalid or oversized ACP frame was dropped")
         finally:
-            # Mark contact lost before waking callers waiting for native replies.
+            # A live process can lose stdout. Keep ownership and notify the
+            # session now. A real exit is reported exclusively by _finish.
             try:
-                code = await asyncio.wait_for(self.process.wait(), 0.5)
+                await asyncio.wait_for(root_exited.wait(), 0.5)
             except TimeoutError:
-                code = None
+                if self.process.returncode is None:
+                    self._disconnected(None)
+
+    def _disconnected(self, code):
+        # Mark contact lost before waking callers waiting for native replies.
+        try:
             self.on_exit(code)
+        finally:
             pending, self.pending = self.pending, {}
             for callback in pending.values():
                 callback(None, BridgeError("transport_unavailable", "Antigravity disconnected", uncertain=True))
-            if code is None:
-                self.on_exit(await self.process.wait())
 
     async def close(self, timeout=15, *, force=False):
         if not self.process:
             return
-        if force:
-            # Stop owned descendants even if the root would exit cleanly on stdin EOF.
-            await self._force_stop()
-        self.process.stdin.close()
         deadline = asyncio.get_running_loop().time() + timeout
         self._close_deadline = min(deadline, self._close_deadline) if self._close_deadline is not None else deadline
+        # The native close request has had its chance. Without a job, taskkill
+        # needs the live root before stdin EOF removes that last reference.
+        if force or self.cleanup_method == "taskkill" or self.cleanup_error:
+            await self._force_stop(retry=True)
+        self.process.stdin.close()
         # Root exit alone does not imply EOF: a grandchild can inherit stdout.
-        _, pending = await asyncio.wait((self.finished,), timeout=max(0, self._close_deadline-asyncio.get_running_loop().time()))
-        if pending:
-            await self._force_stop()
-        for result in await asyncio.wait_for(asyncio.shield(self.finished), 2):
+        if self.finished is not None and not self.cleanup_error:
+            left = max(0, self._close_deadline-asyncio.get_running_loop().time())
+            _, pending = await asyncio.wait((self.finished,), timeout=left)
+            if pending:
+                await self._force_stop()
+        results = ()
+        if self.finished is not None and (not self.cleanup_error or self.process.returncode is not None):
+            results = await asyncio.wait_for(asyncio.shield(self.finished), 2)
+        if self.cleanup_error:
+            # Session errors acquire per-call IDs and retry instructions.
+            raise BridgeError.from_dict(self.cleanup_error.to_dict())
+        for result in results:
             if isinstance(result, BaseException):
                 raise result

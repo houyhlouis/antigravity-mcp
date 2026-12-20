@@ -182,6 +182,7 @@ class RunTests(unittest.TestCase):
         return run
 
     def test_normal_entry_point_chunked_followups_and_log(self):
+        self.env.update(FAKE_AGY_VERSION="1.5.21", FAKE_AGY_HISTORY=str(self.root))
         prompt = "prompt ü\n#fake:chunked"
         run = self.launch(prompt)
         turn = run.wait(timeout=10)
@@ -198,6 +199,20 @@ class RunTests(unittest.TestCase):
             follow = self.launch("continue", conversation_id=turn["result"]["conversation_id"]).wait(10)
             self.assertEqual(follow["result"]["num_turns"], turn_number)
             self.assertEqual(follow["outcome"]["usage"]["total_tokens"], 8898 * turn_number)
+
+    def test_historical_unknown_id_risk_and_fixed_profile_differ_before_acceptance(self):
+        # Exercise the underlying synthetic CLI directly. The service gates
+        # the old profile before launching any such continuation.
+        self.env.update(FAKE_AGY_VERSION="1.5.13", FAKE_AGY_HISTORY=str(self.root))
+        old = self.launch("historical", conversation_id="missing-old").wait(10)
+        self.assertEqual(old["outcome"]["status"], "completed")
+        self.assertTrue((self.root / "missing-old").exists())
+        self.env["FAKE_AGY_VERSION"] = "1.5.20"
+        fixed = self.launch("blocked", conversation_id="missing-new").wait(10)
+        self.assertEqual(fixed["outcome"]["error_code"], "native_rejected")
+        self.assertFalse((self.root / "missing-new").exists())
+        log = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["message"]["content"] for r in log if r.get("event") == "user"], ["historical"])
 
     def test_structured_and_denied(self):
         schema = self.root / "schema.json"

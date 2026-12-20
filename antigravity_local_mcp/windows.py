@@ -9,7 +9,6 @@ import functools
 import json
 import os
 import stat
-import subprocess
 import sys
 import threading
 import time
@@ -17,6 +16,7 @@ from contextlib import contextmanager
 from ctypes import wintypes as w
 from pathlib import Path
 from .path_identity import path_key
+from .windows_jobs import (ProcessJob, bind_jobs, taskkill_argv, terminate_popen_tree)
 
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 READ_CONTROL = 0x00020000
@@ -154,7 +154,7 @@ def _retain_cancelled(operation):
 
 
 class NativeOperation:
-    def __init__(self, pipe, kind, data=None, size=65536):
+    def __init__(self, pipe, kind, data=None, size=65536, *, before_write=None):
         self.pipe, self.done, self.abandoned = pipe, False, False
         self.release = IO_BUDGET.acquire()
         self.overlapped, self.buffer, self.result = Overlapped(), None, None
@@ -166,6 +166,8 @@ class NativeOperation:
             else:
                 self.buffer = ctypes.create_string_buffer(data, len(data)) if kind == "write" else ctypes.create_string_buffer(size)
                 call = api().kernel.WriteFile if kind == "write" else api().kernel.ReadFile
+                if before_write is not None:
+                    before_write()
                 ok = call(pipe.raw, self.buffer, len(self.buffer), None, ctypes.byref(self.overlapped))
             error = 0 if ok else last_error()
             if kind == "connect" and (ok or error == ERROR_PIPE_CONNECTED):
@@ -246,9 +248,7 @@ class API:
         self.advapi = ctypes.WinDLL("advapi32", use_last_error=True)
         ptr = ctypes.c_void_p
         self.bind(self.kernel, "CloseHandle", [w.HANDLE], w.BOOL)
-        self.bind(self.kernel, "CreateJobObjectW", [ptr, w.LPCWSTR], w.HANDLE)
-        self.bind(self.kernel, "AssignProcessToJobObject", [w.HANDLE, w.HANDLE], w.BOOL)
-        self.bind(self.kernel, "TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL)
+        bind_jobs(self.kernel, self.bind)
         self.bind(self.kernel, "LocalFree", [ptr], ptr)
         self.bind(self.kernel, "GetCurrentProcess", [], w.HANDLE)
         self.bind(self.kernel, "OpenProcess", [w.DWORD, w.BOOL, w.DWORD], w.HANDLE)
@@ -369,57 +369,6 @@ def api():
     return API()
 
 
-class ProcessJob:
-    """An unnamed job owned by the bridge, assigned using the child's creation handle."""
-
-    def __init__(self, kernel, handle):
-        self.kernel = kernel
-        self.handle = handle
-
-    @classmethod
-    def assign(cls, process):
-        if sys.platform != "win32":
-            raise OSError("Win32 jobs require Windows")
-        # subprocess.Popen owns this handle. Never reopen a possibly recycled PID.
-        root = getattr(process, "_handle", None)
-        if root is None:
-            return None
-        try:
-            kernel = api().kernel
-            handle = kernel.CreateJobObjectW(None, None)
-        except OSError:
-            return None
-        if not handle:
-            return None
-        try:
-            if kernel.AssignProcessToJobObject(handle, int(root)):
-                job = cls(kernel, handle)
-                handle = None  # Ownership passes to the session.
-                return job
-        except OSError:
-            pass
-        finally:
-            if handle:
-                kernel.CloseHandle(handle)
-        return None
-
-    def kill(self):
-        try:
-            return bool(self.handle and self.kernel.TerminateJobObject(self.handle, 1))
-        except OSError:
-            return False
-
-    def close(self):
-        if self.handle:
-            self.kernel.CloseHandle(self.handle)
-            self.handle = None
-
-
-def taskkill_argv(pid):
-    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    return [str(system / "taskkill.exe"), "/T", "/F", "/PID", str(pid)]
-
-
 def read_available(fd):
     """Return bytes, EOF, or None when a Windows child pipe would block."""
     if sys.platform != "win32":
@@ -433,26 +382,6 @@ def read_available(fd):
             return b""
         raise
     return os.read(fd, min(32768, available)) if available else None
-
-
-def terminate_popen_tree(process, job):
-    """Synchronous counterpart of platforms.terminate_tree for Popen children."""
-    if sys.platform != "win32":
-        raise OSError("Win32 tree termination requires Windows")
-    if job is not None and job.kill():
-        return
-    if process.poll() is not None:
-        return
-    try:
-        subprocess.run(taskkill_argv(process.pid), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    if process.poll() is None:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
 
 
 @functools.lru_cache(maxsize=1)
@@ -553,13 +482,17 @@ def open_handle(path, directory=False, share=1, access=None, disposition=3, attr
         raise
 
 
+def handle_change_time(handle):
+    """Return NT change time. Python 3.11 st_ctime is the creation time."""
+    info = FileBasicInfo()
+    api().check(api().kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info)))
+    return info.changed
+
+
 def file_change_time(path):
-    """True NT change time; Python 3.11 st_ctime is the creation time."""
     handle = open_handle(path, share=7, access=0x80)
     try:
-        info = FileBasicInfo()
-        api().check(api().kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(info), ctypes.sizeof(info)))
-        return info.changed
+        return handle_change_time(handle)
     finally:
         api().kernel.CloseHandle(handle)
 
@@ -660,12 +593,22 @@ def read_line(handle, maximum, timeout, cancelled=None):
             return line
 
 
-def write_line(handle, payload, timeout=WRITE_TIMEOUT, cancelled=None, *, phase="write"):
+def write_line(handle, payload, timeout=WRITE_TIMEOUT, cancelled=None, *, phase="write", writing=None):
     data, sent, deadline = payload + b"\n", 0, time.monotonic() + timeout
+
+    def begin():
+        # Admission and event allocation can consume the remaining budget.
+        io_remaining(deadline, cancelled, phase)
+        if writing is not None:
+            writing.set()
+            # A client reporting a pre-write timeout may already have left the worker.
+            if cancelled is not None and cancelled.is_set():
+                raise ConnectionAbortedError("Local named-pipe operation cancelled")
+
     while sent < len(data):
         remaining = io_remaining(deadline, cancelled, phase)
         part = data[sent:sent + 65536]
-        count = wait_io(NativeOperation(handle, "write", data=part), remaining,
+        count = wait_io(NativeOperation(handle, "write", data=part, before_write=begin), remaining,
                         cancelled, phase=phase)
         if not count:
             raise BrokenPipeError("Pipe write made no progress")
@@ -702,14 +645,17 @@ def _finish_exchange(future, result=None, error=None):
         future.set_result([result, error])
 
 
-def _exchange_worker(address, payload, maximum, timeout, loop, cancelled, finished, release, future):
+def _exchange_worker(address, payload, maximum, timeout, loop, cancelled, finished, release, future, writing):
     handle = None
     deadline = time.monotonic() + timeout
     try:
         handle = OwnedPipe(connect_pipe(address, min(2, timeout), cancelled))
-        write_line(handle, payload, min(WRITE_TIMEOUT, max(0, deadline - time.monotonic())), cancelled)
+        write_line(handle, payload, min(WRITE_TIMEOUT, max(0, deadline - time.monotonic())), cancelled, writing=writing)
         result = read_line(handle, maximum, max(0, deadline - time.monotonic()), cancelled)
-        write_line(handle, b"ACK", min(ACK_TIMEOUT, max(0, deadline - time.monotonic())), cancelled, phase="ACK")
+        try:
+            write_line(handle, b"ACK", min(ACK_TIMEOUT, max(0, deadline - time.monotonic())), cancelled, phase="ACK")
+        except (OSError, EOFError):
+            pass  # The complete broker response is authoritative even if the peer has gone.
         if not loop.is_closed():
             loop.call_soon_threadsafe(_finish_exchange, future, result)
     except BaseException as exc:
@@ -723,14 +669,14 @@ def _exchange_worker(address, payload, maximum, timeout, loop, cancelled, finish
         finished.set()
 
 
-async def exchange(address, payload, maximum, timeout):
+async def exchange(address, payload, maximum, timeout, *, writing=None):
     release = CLIENT_BUDGET.acquire()
     loop, cancelled, finished = asyncio.get_running_loop(), threading.Event(), threading.Event()
     future = loop.create_future()
 
     try:
         threading.Thread(target=_exchange_worker,
-            args=(address, payload, maximum, timeout, loop, cancelled, finished, release, future),
+            args=(address, payload, maximum, timeout, loop, cancelled, finished, release, future, writing),
             daemon=True, name="mcp-pipe-client").start()
     except BaseException:
         release()

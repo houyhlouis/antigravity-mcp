@@ -1,14 +1,16 @@
 """Task and turn transitions, including durable folder reservations."""
+import math
 import time
 import uuid
 
 from .errors import BridgeError
+from .history import provenance
 from .security import preview
 
 LOST = {"needs_resume", "uncertain"}
-STALL_HINT = ("Antigravity does not forward a native subagent's questions or permission prompts over ACP. "
-              "The subagent may be waiting. Send a follow-up asking the agent to check its subagents, interrupt, "
-              "or close the task. To avoid this, use mode accept-edits or auto, or Antigravity allow rules.")
+STALL_HINT = ("A subagent may be waiting. ACP forwarding of questions and permissions changed in agy 1.5.16. "
+              "Check agy_requests for requests offered to this session. Use agy_review_request for human decisions. "
+              "Inspect the task with agy_get. Use agy_interrupt to cancel an active turn or agy_close to stop background work.")
 
 
 def background():
@@ -45,12 +47,20 @@ def claims(task):
             reasons.append(("background", "Antigravity has active background work"))
         if task["background"]["subagents_possibly_running"]:
             reasons.append(("subagents", "Native subagents may still be running"))
+    if task["process"].get("cleanup_pending"):
+        reasons.append(("cleanup", "Owned process cleanup has not been confirmed"))
     task["claims"] = [{"path": path, "kind": k, "reason": v}
                       for path in (task["workdir"], *task["add_dirs"]) for k, v in reasons]
 
 
 def snapshot(t):
     return {k: t[k] for k in ("status", "turn_id", "turn_status", "activity")}
+
+
+def shutdown(method, native_close="not_requested", *, confirmed=False):
+    acknowledged = native_close == "acknowledged"
+    return dict(method=method, native_close=native_close, native_acknowledged=acknowledged,
+                cleanup_confirmed=confirmed, uncertain=not (confirmed and acknowledged))
 
 
 def ready(t):
@@ -72,24 +82,64 @@ def next_turn_id(t):
     return f"turn-{number}"
 
 
-def start_turn(t, prompt):
+def start_turn(t, prompt, content=None):
     t.update(status="running", activity="turn", turn_status="running", turn_id=next_turn_id(t),
              stop_reason=None, error=None, summary="")
     return dict(turn_id=t["turn_id"], prompt_preview=preview(prompt, 500), started_at=time.time(),
+                _input=provenance(t["session_id"], prompt if content is None else content),
                 ended_at=None, stop_reason=None, usage={}, final_message="", files=[], commands=[], steers=[],
                 background_segments=[], denied_actions=[], tool_errors=[], structured_output=None,
                 evidence_complete=False, evidence_lost=False, status="running")
 
 
+def bind_session(turn, session_id):
+    # A first print-mode turn receives its conversation ID only after launch.
+    if turn and "_input" in turn and turn["_input"]["session_id"] is None:
+        turn["_input"]["session_id"] = session_id
+
+
+def native_reason(value):
+    """Keep diagnostic text for future stop reasons, excluding local close signals."""
+    if not isinstance(value, str) or not value.strip() or value in ("closed", "broker_stopped"):
+        return None
+    try:
+        return value if preview(value, 128) == value else None
+    except UnicodeError:
+        return None
+
+
+def accounting_number(value):
+    # Both engines can mix integers and floating point counters across turns.
+    # Exclude values that cannot be represented during addition or subtraction.
+    try:
+        return type(value) in (int, float) and value >= 0 and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def usage_values(value):
+    if not isinstance(value, dict):
+        return {}
+    return {key: amount for key, amount in value.items()
+            if isinstance(key, str) and key.isprintable() and accounting_number(amount)}
+
+
 def add_usage(total, delta):
-    for key, value in delta.items():
-        if type(value) in (int, float):
-            total[key] = total.get(key, 0) + value
+    for key, value in usage_values(delta).items():
+        previous = total.get(key, 0)
+        amount = previous + value if accounting_number(previous) else value
+        if accounting_number(amount):
+            total[key] = amount
 
 
-def finish_turn(t, turn, reason, usage, error=None):
+def finish_turn(t, turn, reason, usage, error=None, *, unknown=False):
     status, ts = "completed", "completed"
-    if error:
+    if unknown or (not error and reason not in ("end_turn", "cancelled", "closed", "broker_stopped",
+                                                "refusal", "max_tokens", "max_turn_requests")):
+        status, ts = "failed", "unknown"
+        error = error or BridgeError("invalid_response", "Antigravity returned an invalid terminal result")
+        turn["evidence_lost"] = True
+    elif error:
         status, ts = "failed", "failed"
     elif reason in ("cancelled", "closed", "broker_stopped"):
         status, ts = "interrupted", "cancelled"
@@ -98,11 +148,9 @@ def finish_turn(t, turn, reason, usage, error=None):
     elif reason in ("max_tokens", "max_turn_requests"):
         status, ts = "failed", "truncated"
         error = BridgeError("turn_truncated", "The turn reached its limit", next_steps=["Send a follow-up to continue."])
-    elif reason != "end_turn":
-        status, ts, error = "failed", "unknown", BridgeError("native_rejected", f"Unknown stop reason: {reason}")
     t.update(status=status, activity="none", turn_status=ts, stop_reason=reason, error=error.to_dict() if error else None)
     turn.update(ended_at=time.time(), stop_reason=reason, usage=usage, status=ts,
-                evidence_complete=not turn["evidence_lost"] and ts != "unknown")
+                evidence_complete=not turn["evidence_lost"] and not turn.get("evidence_pending"))
     t["usage"]["last_turn"] = usage
     add_usage(t["usage"]["cumulative"], usage)
 
@@ -138,15 +186,25 @@ def lost(t, turn=None, uncertain=False):
 
 
 def restored(t, turn, replayed):
-    if turn and turn["status"] == "unknown" and replayed:
-        # Assistant history chunks carry text but no terminal stop reason.
-        turn["final_message"] = replayed
-        t["summary"] = preview(replayed, 16384)
+    report = {}
+    if replayed is not None:
+        status = "preserved"
+        if turn and turn["status"] == "unknown":
+            status = "unattributed"
+            if replayed.text:
+                # History can supply text, never authoritative timing, completion or a stop reason.
+                turn["final_message"] = replayed.text
+                t["summary"] = preview(replayed.text, 16384)
+                status = "restored"
+        report["history"] = {"source": "session/load", "status": status, "turn_id": t["turn_id"],
+                             "reason": replayed.reason, "native_ordinal": replayed.native_ordinal,
+                             "completeness": "unverified"}
     t.pop("before_loss", None)
     previous = t["background"]
     t["background"] = {**background(), "subagents_possibly_running": previous["subagents_possibly_running"],
                        "hint": previous["hint"]}
     ready(t)
+    return report
 
 
 def failed(t, error):

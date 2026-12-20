@@ -1,18 +1,22 @@
 # Antigravity MCP
 
+**English** · [简体中文](README.zh-CN.md)
+
 **Let Claude Code (or another MCP client) hand coding work to Google's Antigravity CLI on your computer, and keep a two-way conversation with it.**
 
 Antigravity MCP is a small local MCP server. It turns the [Antigravity CLI](https://antigravity.google/product/antigravity-cli) (`agy`) on your computer into persistent coding subagents for your main AI agent:
 
 - **Persistent conversations.** Start a task, follow its progress, send follow-ups, steer or interrupt a running turn, and resume after a restart.
-- **Feels like `agy`.** The same models, thinking levels, modes (`default`, `accept-edits`, `plan`, and Auto where Antigravity offers it), custom agents, skills and slash commands such as `/compact` or `/goal`. Your `agy` settings, rules and permission rules apply unchanged.
+- **Task settings.** Choose a model, thinking level and permission mode. Check `agy_models` for account defaults and `agy_capabilities` for the options and slash commands last offered to your ACP task. Use `agy_agents` and `agy_skills` to [explore a folder without registering it](docs/tools.md#discovering-a-folder).
 - **Two-way communication.** When the Antigravity agent asks a question, the main agent answers it.
-- **Safe approvals.** Antigravity's permission engine decides what needs approval. Nothing is approved silently: approvals go to you, or to Antigravity's own Auto mode if you choose it. The main agent may always deny.
+- **Approvals.** Antigravity's permission engine decides what needs approval. By default, the main agent can deny a request and only you can grant it. Antigravity's own Auto mode is available where the CLI offers it.
 - **Parallel work in Git worktrees.** Give each task its own worktree, then take the result as a reviewable patch.
-- **Account-friendly.** Shows your remaining quota, never retries a failed turn on its own, and runs at most four Antigravity sessions at once by default.
+- **Account limits.** Shows quota when available, never retries a failed turn on its own, and runs at most four Antigravity sessions at once by default.
 - **No extra dependencies.** Python standard library only. Windows, macOS and Linux, local pipes and sockets only (never a network port).
 
-It uses only interfaces that Google documents for Antigravity CLI: the [Agent Client Protocol server `agy acp`](https://antigravity.google/docs/cli/acp) (the same interface that Zed, JetBrains IDEs and Xcode use) and [headless mode](https://antigravity.google/docs/cli/headless). It never touches your Google sign-in. See [Terms of use](#terms-of-use).
+The bridge runs the official CLI through [`agy acp`](https://antigravity.google/docs/cli/acp/), [headless mode](https://antigravity.google/docs/cli/headless) and documented CLI commands. The CLI manages authentication. See [Terms of use](#terms-of-use).
+
+This guide covers **0.2.0 (unreleased)**. If you have existing tasks, read the [upgrade notes](CHANGELOG.md#upgrading-from-012) and [back up your state](docs/installation.md#updating) before starting the new broker.
 
 ## Contents
 
@@ -32,12 +36,12 @@ It uses only interfaces that Google documents for Antigravity CLI: the [Agent Cl
 | You need | Version | Check with |
 |---|---|---|
 | Python | 3.11 or newer | `python3 --version` (Windows: `py -3 --version`) |
-| Antigravity CLI | 1.5.0 or newer (tested with 1.5.13) | `agy --version` |
+| Antigravity CLI | 1.5.0 or newer. [Headless follow-ups](docs/usage.md#headless-tasks-and-structured-output) require stable 1.5.20 or newer | `agy --version` |
 | An Antigravity sign-in | Google account, Gemini Enterprise, Gemini API key or Google Cloud credentials | run `agy` once |
 | An MCP client | Claude Code, Claude Desktop, or another stdio client | |
 | Git (only for worktrees) | 2.36 or newer | `git --version` |
 
-**Antigravity CLI must be installed and signed in on the same computer and under the same OS account that runs the MCP server.** The server starts `agy` as that account, and `agy` uses the sign-in cached there.
+**Antigravity CLI must be installed and signed in on the same computer and under the same OS account that runs the MCP server.** For API keys or Cloud credentials, check the [launch environment](docs/configuration.md#antigravitys-own-settings).
 
 ## Installation
 
@@ -80,7 +84,7 @@ git clone https://github.com/houyhlouis/antigravity-mcp.git
 cd antigravity-mcp
 ```
 
-Or download **Source code (zip)** from the [latest release](https://github.com/houyhlouis/antigravity-mcp/releases/latest) and extract it. Nothing has to be installed after downloading.
+The clone starts on the default branch. To try the candidate, select the revision containing this guide on GitHub and use **Code → Download ZIP**. For a published version, use **Source code (zip)** from the [latest release](https://github.com/houyhlouis/antigravity-mcp/releases/latest) and follow its bundled README. Extract the ZIP into a fresh folder. You can run `server.py` directly.
 
 ### Step 4: Check that it works
 
@@ -91,7 +95,7 @@ python3 server.py --version
 python3 server.py doctor
 ```
 
-On Windows use `py -3` instead of `python3`. `doctor` checks Python, the `agy` executable and its version, ACP support and the state folder. It starts nothing and uses no quota.
+On Windows use `py -3` instead of `python3`. `doctor` checks Python, the state folder, `agy` and ACP support without starting a broker or spending quota. Check both `installation_ready` and `signed_in`. If sign-in is unknown, [check the reason](docs/troubleshooting.md#run-the-doctor-first).
 
 ### Step 5: Connect your MCP client
 
@@ -150,7 +154,11 @@ other approach B. Show me both patches when they are done.
 Continue the same Antigravity conversation: add a --json flag and run the tests again.
 ```
 
-Behind the scenes the main agent starts work with `agy_start`, polls `agy_events` until the turn ends, answers questions with `agy_respond`, shows approvals to you with `agy_review_request`, and reads the result with `agy_get`. See the [usage guide](docs/usage.md).
+Your main agent starts work with `agy_start`, watches the returned `task_id` with `agy_events`, then reads `agy_get` with `view: "result"`. A successful read can reveal a failed turn. Check the outcome and the evidence before relying on the answer.
+
+If a question or permission comes up, `agy_requests` shows the full prompt. The main agent can answer questions with `agy_respond` or ask you to decide with `agy_review_request`. See the [usage guide](docs/usage.md#choosing-a-tool) to find an earlier turn, continue a local task or import an Antigravity conversation.
+
+For [headless tasks](docs/usage.md#headless-print-deadlines), `agy_start` and `agy_send` each accept an optional `timeout_seconds` (integer, minimum 1). The bridge passes `--print-timeout` to `agy` for that turn only. Later turns inherit no deadline.
 
 ## Approvals and questions
 
@@ -159,32 +167,26 @@ Antigravity asks before actions that its [permission rules](https://antigravity.
 | Who | May |
 |---|---|
 | The main agent | Always **deny**. Answer the Antigravity agent's **questions** |
-| You | **Allow** or deny, in your MCP client's prompt (`agy_review_request`) or in a terminal: `python3 server.py review REQUEST_ID` |
+| You | **Allow** or deny in your MCP client's prompt (`agy_review_request`) or in your own interactive terminal |
 | Antigravity's Auto mode (`mode: "auto"`) | Let Antigravity's own reviewer decide, where Antigravity offers Auto mode |
 
-The main agent can approve only if you set `approval_relay = true` in the [settings file](docs/configuration.md). Client review forms follow the client's MCP revision; if a form cannot be shown there (for example a multi-select question on MCP `2025-06-18`), the request stays pending for `server.py review REQUEST_ID`. The server never uses `--dangerously-skip-permissions`. To get fewer prompts, add allow rules in Antigravity (`/permissions`) or use `mode: "accept-edits"`.
+If the client cannot show the form, the request stays pending. For `human_review_required`, check the [terminal review command](docs/troubleshooting.md#pending-questions-and-approvals) in `error.next_steps` and run it yourself.
+
+The main agent can grant one-time approvals only if you set `approval_relay = true` in the [settings file](docs/configuration.md). The server never uses `--dangerously-skip-permissions`.
 
 ## Terms of use
 
-You use Antigravity under [Google's terms](https://antigravity.google/terms), and you are responsible for what the agents you start do. This project is designed to stay inside them:
+Section 6 of [Google's Antigravity Additional Terms](https://antigravity.google/terms/) permits running the unmodified official runtime through supported interfaces. These include [ACP clients](https://antigravity.google/docs/cli/acp/), supported CLI and headless calls, and another agent harness invoking Antigravity as a tool or subagent.
 
-- It runs only the official `agy` program through interfaces that Google documents for third-party clients ("Any ACP client can launch Antigravity CLI"), and identifies itself honestly as `antigravity-mcp`.
-- It never reads, copies or uses your sign-in token, never calls Google's services directly, and never signs in or out for you.
-- It respects Antigravity's permission engine and your account limits (see [Limitations](docs/limitations.md)).
+The terms restrict using credentials or entitlements directly outside the runtime, modifying or bypassing it, proxying raw model access for another agent loop or inference backend, and sharing, pooling or reselling individual entitlements.
 
-Google's Additional Terms of Service for Antigravity also say that "using third party software, tools, or services to access the Service (e.g. using OpenClaw with Antigravity OAuth) is a breach of this Agreement". This project does not use your Antigravity OAuth sign-in at all; it drives the official CLI the way a supported editor does. Read the terms yourself and decide whether your use is covered. If in doubt, ask Google in the [Antigravity forum](https://discuss.ai.google.dev/c/antigravity/64). This project is not affiliated with or endorsed by Google.
+Check the terms that apply to your account, including administrator terms for business or Cloud use. Account limits and [permission checks](docs/security.md) still apply. Supervise the agents you start. This is an independent project with no Google affiliation or endorsement.
 
 ## Updating and uninstalling
 
-**Update:** stop the background broker first, then update the files, then restart your MCP client:
+**Before updating**, finish or reconcile active work, quit all MCP clients and stop the broker with its **original configuration**. Back up the entire protected state directory while stopped. Only then update the files or settings. The first broker startup [migrates older databases to schema 6](docs/architecture.md#retention-and-upgrades). Restart all clients and verify the broker with [the upgrade checklist](docs/installation.md#updating). A downgrade requires the matching stopped-state backup.
 
-```bash
-cd antigravity-mcp
-python3 server.py stop
-git pull
-```
-
-**Uninstall:** `python3 server.py stop`, remove the server from your client (`claude mcp remove antigravity --scope user`), delete the folder, and optionally the state folder (`~/.local/state/antigravity-mcp` on macOS/Linux, `%LOCALAPPDATA%\AntigravityMCP` on Windows). Antigravity's own conversations stay in Antigravity.
+**To uninstall**, stop the broker with the same configuration, remove the server from your client (`claude mcp remove antigravity --scope user` for Claude Code) and follow the [removal steps](docs/installation.md#uninstalling). Antigravity's own conversations stay in Antigravity.
 
 ## Troubleshooting
 
@@ -193,9 +195,9 @@ git pull
 | Anything unclear | `python3 server.py doctor` |
 | `agy executable not found` | Make sure `agy --version` works in a new terminal, or set `agy_binary` to its full path in the [settings file](docs/configuration.md) |
 | `not_signed_in` | Run `agy` in a terminal on this computer as the same OS account and sign in (over SSH: `agy acp --login`) |
-| `quota_exhausted` | Check `agy_usage`; wait for the reset time or choose another model |
-| A task stays `waiting` | A question or an approval is pending: list them with `agy_requests`, or run `server.py review REQUEST_ID` |
-| A folder stays reserved after a task finished | The task may still have background work or native subagents. See `claims` in `agy_get`; close the task with `agy_close` |
+| `quota_exhausted` | Check `agy_usage` for a reset time if available. Wait for quota to reset |
+| A task stays `waiting` | Check `agy_requests` for pending questions or approvals |
+| A folder stays reserved after a task finished | The task may still have background work, native subagents, an unconfirmed close, or recovery state. Check `claims` in `agy_get` and release an owned session with `agy_close` |
 
 More in [docs/troubleshooting.md](docs/troubleshooting.md).
 
@@ -232,7 +234,7 @@ The MCP server that your client starts is a thin adapter. A background *broker* 
 python3 scripts/run_tests.py
 ```
 
-The offline suite uses a simulated `agy` and no quota. CI runs it on Windows, macOS and Linux with Python 3.11 and 3.14. See [docs/development.md](docs/development.md).
+The offline suite uses a simulated `agy` and no quota. CI runs it on Windows, macOS and Linux with Python 3.11 and 3.14. See [docs/development.md](docs/development.md) for test instructions, [validation results by version](docs/development.md#validation-status) and the [offline storage benchmark](docs/development.md#storage-benchmark).
 
 ## License
 
